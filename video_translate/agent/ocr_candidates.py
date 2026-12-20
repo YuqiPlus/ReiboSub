@@ -15,6 +15,7 @@ import shutil
 from statistics import median
 
 from video_translate.asr_review_web import write_json_atomic
+from video_translate.agent import ocr_windows
 
 SCRIPTS = {'korean': r'[가-힣ㄱ-ㅎㅏ-ㅣ]', 'japanese': r'[ぁ-ゖァ-ヺ一-龯]',
            'chinese': r'[一-龯]', 'english': r'[A-Za-z]'}
@@ -45,6 +46,17 @@ def adjacent(a, b):
             and max(a[0]-b[2], b[0]-a[2], 0) <= .08)
 
 
+def plausible_editor_text(row, box):
+    """Defer coherent, stable text to visual review instead of group quarantine."""
+    if not box:
+        return False
+    text=row.get('text','')
+    words=re.findall(r'[^\W_]+',text,flags=re.UNICODE)
+    return (row['end']-row['start']>=.9 and len(row.get('boxes',[]))>=3
+            and box[2]-box[0]>=.16 and len(words)>=3 and sum(map(len,words))>=12
+            and float(row.get('average_confidence') or 0)>=.76)
+
+
 def candidate_groups(rows, language, width, height):
     pattern = re.compile(SCRIPTS.get(language, r'\w'))
     native = [r for r in rows if pattern.search(r.get('text', ''))]
@@ -57,7 +69,7 @@ def candidate_groups(rows, language, width, height):
         if row['id'] in protected:
             continue
         box = normalized_box(row, width, height)
-        if box is None or any(min(row['end'], n['end']) > max(row['start'], n['start']) and adjacent(box, b)
+        if box is None or plausible_editor_text(row,box) or any(min(row['end'], n['end']) > max(row['start'], n['start']) and adjacent(box, b)
                               for n, b in native_boxes):
             protected.add(row['id']); continue
         text = row.get('text', '')
@@ -125,7 +137,24 @@ def machine_tracks(rows, language, width, height):
     return result
 
 
-def prepare(raw_dir, output, *, language, width, height, vision, llm_json, cue_timing, progress, prior_report=None):
+def completed_review(folder, raw_sha256):
+    """Find a completed, self-contained audit, not merely an LLM response directory."""
+    paths = sorted(Path(folder).glob('ocr_candidates_*/candidate-review.json'),
+                   key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
+    for path in paths:
+        try:
+            report = json.loads(path.read_bytes())
+            if (report.get('version') == 1 and report.get('raw_sha256') == raw_sha256
+                    and not report.get('prior_report') and isinstance(report.get('decisions'), list)
+                    and isinstance(report.get('groups'), list) and isinstance(report.get('quarantined_ids'), list)):
+                return path
+        except (OSError, ValueError, AttributeError):
+            continue
+    return None
+
+
+def prepare(raw_dir, output, *, language, width, height, vision, llm_json, cue_timing, progress,
+            prior_report=None, completed_report=None, duration=None):
     from video_translate.ocr.geometry_refine import _load_tracks, tracks_to_geometry_cues
     from video_translate.subtitle.srt import write_srt
     raw_dir, output = Path(raw_dir), Path(output)
@@ -138,15 +167,31 @@ def prepare(raw_dir, output, *, language, width, height, vision, llm_json, cue_t
     prior = json.loads(Path(prior_report).read_text(encoding='utf-8')) if prior_report else {}
     seed = set(prior.get('quarantined_ids', [])) if prior.get('raw_sha256') == raw_hash else set()
     # Never inherit an old drop of native text or an adjacent name fragment.
-    protected, _ = candidate_groups(rows, language, width, height)
+    protected, all_groups = candidate_groups(rows, language, width, height)
     seed -= protected
-    _, groups = candidate_groups([r for r in rows if r['id'] not in seed], language, width, height)
-    if len(groups)>240:
-        raise ValueError('OCR噪声候选组超过预算，需补充画面证据，未提交无上限精修')
+    groups = candidate_groups([r for r in rows if r['id'] not in seed], language, width, height)[1] if seed else all_groups
+    # At most six noise-classification requests. A rare low-volume group that
+    # does not fit is kept as uncertain evidence, never a reason to discard
+    # dialogue or reject the entire video. Preserve the normal ordering below cap.
+    review_groups = groups if len(groups)<=240 else sorted(groups,key=lambda g:(-g['track_count'],g['id']))[:240]
+    deferred = sorted({g['id'] for g in groups} - {g['id'] for g in review_groups})
+    if deferred:
+        progress(f'agent_ocr_noise: {len(deferred)} 个低频组未分类，保留全部轨迹进入时段精修')
     dropped = set(seed); decisions = []
-    for offset in range(0, len(groups), 40):
-        batch = groups[offset:offset+40]
-        progress(f'agent_ocr_noise: review {offset//40+1}/{(len(groups)+39)//40} groups')
+    reuse = None
+    if completed_report and not prior_report:
+        saved = json.loads(Path(completed_report).read_bytes())
+        audited, history = reviewed_drops(review_groups, {'groups': saved.get('decisions', [])})
+        if (saved.get('raw_sha256') == raw_hash and saved.get('input_tracks') == len(rows)
+                and saved.get('protected_tracks') == len(protected) and saved.get('groups') == groups
+                and not saved.get('prior_report') and not (audited & protected)
+                and sorted(audited) == saved.get('quarantined_ids')
+                and len(rows) - len(audited) == saved.get('kept_tracks')):
+            dropped, decisions, reuse = audited, history, str(completed_report)
+            progress('agent_ocr_noise: 已校验并复用整份候选审核，不再请求噪声分类')
+    for offset in range(0, 0 if reuse else len(review_groups), 40):
+        batch = review_groups[offset:offset+40]
+        progress(f'agent_ocr_noise: review {offset//40+1}/{(len(review_groups)+39)//40} groups')
         result = llm_json(output, f'noise-{offset//40+1}', 'ocr_geometry_refinement', INSTRUCTION,
                           {'source_language': language, 'vision': vision,
                            'groups': [{k: v for k, v in g.items() if k != 'track_ids'} for g in batch]})
@@ -156,22 +201,27 @@ def prepare(raw_dir, output, *, language, width, height, vision, llm_json, cue_t
     report = {'version': 1, 'raw_tracks': str(tracks_path),
               'raw_sha256': raw_hash, 'prior_report': str(prior_report) if prior_report else None,
               'input_tracks': len(rows), 'protected_tracks': len(protected), 'kept_tracks': len(kept),
-              'quarantined_ids': sorted(dropped), 'decisions': decisions, 'groups': groups,
+              'quarantined_ids': sorted(dropped), 'decisions': decisions, 'groups': groups, 'reused_from': reuse,
+              'deferred_group_ids_kept': deferred,
               'notice': '仅隔离有模型分类依据的界面噪声；原始轨迹/图片证据未删除，不确定组保留。'}
     write_json_atomic(output/'candidate-review.json', report)
-    if len(kept)>3000:
-        raise ValueError('候选审核后仍超过3000条轨迹，已保留审核记录；需要进一步定位噪声，不直接发出上千批请求')
     write_json_atomic(output/'tracks.json', kept)
     boxes = {}
     for track in kept:
         for box in track.get('boxes', []):
             key = (box.get('time'), box.get('text'), tuple(box.get('bbox', [])))
             boxes[key] = box
-    write_json_atomic(output/'ocr_boxes.json', sorted(boxes.values(), key=lambda b: b.get('time', 0)))
+    boxes = sorted(boxes.values(), key=lambda b: b.get('time', 0))
+    write_json_atomic(output/'ocr_boxes.json', boxes)
     shutil.copy2(raw_dir/'run.yaml', output/'run.yaml')
     write_json_atomic(output/'machine.tracks.json', machine_tracks(kept, language, width, height))
     cues = tracks_to_geometry_cues(_load_tracks(output/'machine.tracks.json'), cue_timing=cue_timing)
     write_srt(cues, output/'source.machine.srt')
+    window_meta = {}
+    if len(kept) > ocr_windows.TRACK_LIMIT:
+        windows = ocr_windows.write_inputs(output, kept, boxes, cues, raw_hash, duration)
+        window_meta = {'window_count': len(windows), 'window_manifest': str(output/ocr_windows.MANIFEST)}
+        progress(f'agent_ocr_windows: 保留 {len(kept)} 条轨迹，按时间分为 {len(windows)} 段独立精修')
     progress(f'agent_ocr_noise: {len(rows)} tracks -> {len(kept)} candidates, {len(cues)} machine cues; raw data preserved')
     return {'debug_dir': str(output), 'report': str(output/'candidate-review.json'), 'machine_seed_version': 2,
-            'raw_tracks': len(rows), 'kept_tracks': len(kept), 'machine_cues': len(cues)}
+            'raw_tracks': len(rows), 'kept_tracks': len(kept), 'machine_cues': len(cues), **window_meta}

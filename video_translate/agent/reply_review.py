@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from pathlib import Path
 
 
@@ -62,6 +63,12 @@ def assert_pending(state):
     return pending
 
 
+def _overlapping_window(window, cue):
+    return (isinstance(window, (list, tuple)) and len(window) == 2
+            and all(type(value) in (int, float) and math.isfinite(value) for value in window)
+            and window[0] < window[1] and min(window[1], cue.end) > max(window[0], cue.start))
+
+
 def source_context(state, cue_id):
     """Reuse recorded observations, clearly separated from verified original text."""
     from video_translate.subtitle.srt import read_srt
@@ -69,17 +76,30 @@ def source_context(state, cue_id):
     cue=next(c for c in read_srt(Path(source['path'])) if c.index==cue_id)
     audio=[]
     for observation in state.get('audio_observations', []):
-        window=observation.get('window', [0,0])
-        if min(window[1],cue.end)<=max(window[0],cue.start):continue
+        window=observation.get('window')
+        if not _overlapping_window(window,cue):continue
         audio.append({'kind':'local_asr_candidate','window':window,'cues':observation.get('cues', []),
                       'notice':'已有局部ASR候选，不是经过确认的听音真值。'})
+    # review_audio stores per-cue candidates separately from transcribe_clip.
+    # A padded audio window is not a timestamp for every word it contains.
+    valid_sources={state['selected'],source.get('evidence_source_id',state['selected'])}-{None}
+    scoped={}
+    for row in state.get('evidence', {}).get(str(cue_id), []):
+        engine=row.get('engine');window=row.get('window');text=row.get('text')
+        if (engine not in {'whisper','qwen'} or row.get('source_id') not in valid_sources
+                or not _overlapping_window(window,cue) or not isinstance(text,str) or not text.strip()):
+            continue
+        text=text.strip()
+        key=(engine,tuple(window),text)
+        scoped[key]={'kind':'cue_audio_review_candidate','engine':engine,'window':window,'text':text,
+                     'notice':'已有局部重听候选；window是取音窗口，不是候选正文的逐字时间。可能包含邻条内容，不是已确认原文。'}
     visual=[]
     for observation in state.get('screen_observations', []):
         times=[f['time_seconds'] for f in observation.get('frames', []) if cue.start<=f['time_seconds']<=cue.end]
         if times:visual.append({'kind':'recorded_visual_observation','time_seconds':times,'summary_zh':observation.get('summary_zh'),
                                 'notice':'已有视觉模型摘要，不是本轮亲自看图，也不能据此补出未识别文字。'})
     return {'source_kind':source.get('kind'),'cue_id':cue_id,'start':cue.start,'end':cue.end,
-            'local_asr_candidates':audio[-4:],'recorded_visual_observations':visual[-4:]}
+            'local_asr_candidates':audio[-4:]+list(scoped.values())[-4:],'recorded_visual_observations':visual[-4:]}
 
 
 def record(state, result):

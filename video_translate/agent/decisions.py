@@ -71,8 +71,10 @@ def evidence_catalog(state):
         'local_video_required': video_required(state),
     }}]
     if state.get('probe'):
+        from video_translate.agent.caption_tracks import catalog
         rows.append({'id': 'metadata', 'kind': 'metadata', 'facts': {
-            key: state['probe'].get(key) for key in ('title', 'duration', 'subtitles')
+            **{key: state['probe'].get(key) for key in ('title', 'duration')},
+            'caption_catalog':catalog(state),
         }})
     for key, source in state.get('sources', {}).items():
         rows.append({'id': f'source:{key}', 'kind': 'source', 'facts': {

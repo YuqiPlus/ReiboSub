@@ -62,7 +62,7 @@ def test_agent_preview_queue_reports_waiting_and_clears_it_without_changing_phas
     queue=ResourceQueue();session=AgentSession(id='s',phase='autonomous_ocr_trial')
     monkeypatch.setattr(web,'_OCR_RESOURCE_QUEUE',queue)
     monkeypatch.setattr(web,'_AGENT_SESSIONS',{'s':session})
-    monkeypatch.setattr(web,'_persist_session',lambda *a,**kw:None)
+    monkeypatch.setattr(web,'_persist_session',lambda *a,**kw:None,raising=False)
     def work():
         token=OCR_SESSION.set('s')
         try:

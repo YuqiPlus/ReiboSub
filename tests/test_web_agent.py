@@ -3187,6 +3187,22 @@ def test_retry_failed_agent_regenerates_glossary_from_existing_source(monkeypatc
     assert calls == [f"glossary:{source}:节目名参考"]
 
 
+def test_checkpoint_can_only_resume_through_retry_not_glossary_or_answer(monkeypatch):
+    session = web_agent.AgentSession(id='checkpoint', status='waiting', phase='autonomous_checkpoint',
+        payload={'agent_mode':'autonomous'}, question={'kind':'autonomous_checkpoint'})
+    monkeypatch.setattr(web_agent, '_AGENT_SESSIONS', {session.id:session})
+    calls=[]
+    monkeypatch.setattr(web_agent, '_run_agent_async', lambda sid,target:calls.append((sid,target)))
+    with pytest.raises(ValueError, match='点击继续处理'):
+        web_agent.answer_agent_session(session.id, {'action':'autonomous_reply','clue':'没有疑点'})
+    assert not calls
+    assert web_agent.retry_agent_session(session.id) is session
+    assert session.status=='running' and not session.question
+    assert calls==[(session.id,web_agent._agent_retry_current_phase)]
+    with pytest.raises(RuntimeError, match='不能重试或继续'):
+        web_agent.retry_agent_session(session.id)
+
+
 def test_agent_translate_after_glossary_exposes_sidecar_paths(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(web_agent, "_AGENT_SESSIONS", {})
     source = tmp_path / "source.srt"
@@ -3821,25 +3837,28 @@ def test_ocr_v2_preview_does_not_load_ocr_model(monkeypatch):
     assert result is None
 
 
-def test_ocr_v3_preview_is_blocked_while_full_ocr_uses_gpu(monkeypatch):
-    monkeypatch.setattr(web_agent, "_OCR_ACTIVE_COMMANDS", 1)
-    monkeypatch.setattr(
-        web_agent,
-        "_ocr_preview_model",
-        lambda language, device: (_ for _ in ()).throw(AssertionError("preview model should remain unloaded")),
-    )
-
-    with pytest.raises(RuntimeError, match="完整 OCR 任务正在使用 GPU"):
-        web_agent._ocr_preview_analysis(
-            object(),
-            {
-                "analyze_ocr": True,
-                "ocr_extraction_mode": "region_v3",
-                "ocr_shape_mode": "horizontal_preferred",
-            },
-            time_seconds=0,
-            frame_index=0,
-        )
+def test_ocr_v3_preview_queues_while_full_ocr_uses_gpu(monkeypatch):
+    from contextlib import contextmanager
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    from video_translate.ocr.resources import ResourceQueue
+    waiting=threading.Event();loaded=threading.Event()
+    class TrackedQueue(ResourceQueue):
+        @contextmanager
+        def slot(self,**kw):
+            callback=kw['on_wait']
+            kw['on_wait']=lambda position:(waiting.set(),callback(position))
+            with super().slot(**kw):yield
+    queue=TrackedQueue()
+    monkeypatch.setattr(web_agent,'_OCR_RESOURCE_QUEUE',queue)
+    monkeypatch.setattr(web_agent,'_ocr_preview_model',lambda *a:loaded.set())
+    monkeypatch.setattr(web_agent,'_ocr_frame',lambda *a,**kw:[])
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with queue.slot(on_wait=lambda _:None):
+            future=pool.submit(web_agent._ocr_preview_analysis,object(),
+                {'analyze_ocr':True,'ocr_extraction_mode':'region_v3'},time_seconds=0,frame_index=0)
+            assert waiting.wait(2) and not loaded.is_set() and not future.done()
+        assert future.result(timeout=2)['accepted']==[] and loaded.is_set()
 
 
 def test_ocr_gpu_command_detection_covers_full_and_hybrid_runs():

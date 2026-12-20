@@ -20,6 +20,7 @@ PROMPT = '''你是字幕局部复核Agent。用户只授权复核target_ids：�
 如果提供reviewed_glossary，则它是用户已审核的固定译法，优先级高于保留原文原则；不能擅自更名、删去已确认的译名或拿自己的猜测替换。
 user_guidance是用户对具体译文疑点提供的意思线索或偏好，不是原文识别证据；仍须结合原文和上下文检查，不可据此改原文、时间或无关条目。
 source_evidence若提供，仅为已有OCR来源、局部ASR候选和视觉模型摘要。source_kind=ocr时不要误称为语音原文；已有ASR候选与视觉摘要不是本轮亲自听音或看图，不可假称已验证原音。必须在判断中明确说明已提交线索能否被现有原文和上下文支持，不能忽略线索；不能支持就给出具体冲突，不要再问同一个问题。
+若同时有短片段识别和局部重听候选，必须对照两份结果与用户线索，区分“确实属于本条”与“带前后余量时听到的邻条”。需读到随后两条（若存在），不能把后续条已承载的同一句搬回本条；独立重复说的话不因此删除。只保留有依据的本条意思，不凭上下文补全听不清的话。
 先read_context；不够再扩大或search_context取证。propose中每条必须引用本条和必要上下文。不能只拿旧问题说明当证据。
 propose格式 {decisions:[{id:整数,action:"keep|revise|uncertain",replacement:null或最小修改后的整条目标语言译文,reason_zh:"判断理由",evidence:[{id:整数,quote:"源字幕原样片段"}]}]}。zh只是历史字段名，实际语言以target_language为准。
 keep/uncertain的replacement必须null。每个id最多提案两次；checker拒绝后不要硬改，可补证据或改为keep/uncertain。
@@ -33,6 +34,7 @@ CHECK_PROMPT = '''独立审查局部字幕处理提案，不要迎合提案或�
 同样，不能仅因这些风格理由reject一个keep。相邻条有音译不能证明本条保留原文的人名错误。
 reviewed_glossary是用户已审核的固定译法，人名判断必须遵守它；不能以“自己未确认官方名”为由否定用户选择。
 user_guidance是用户提交的译文含义线索，不自动等于原文真值；source_evidence仅为注明来源的已有OCR/ASR候选和视觉模型摘要。必须核对线索是否被现有证据支持，不能忽略，也不能声称自己听过音频或看过未提供的图片。
+有两种局部语音结果时要核对两份。取音窗口跨邻条不代表其中的句子都属于目标条；若后续字幕已经承载同一处话语，不允许把它再写进本条。不能把真实重复或不确定的内容一概删掉。
 先核对target.zh实际包含什么；不能声称本条有一个实际不存在的中文名或译法。不要无条件服从历史review。
 “可能会有另一种理解”不等于事实错误：必须说明与上下文冲突的具体事实，不能仅凭可能歧义reject自然口语的keep。
 相邻字幕明确支持的补充原因、解释不是无依据增译；“该信息下一条已说，本条不用重复”是风格/冗余偏好，不是实质错误，不得批准删除。
@@ -79,9 +81,10 @@ def replace_only_cue_text(data: bytes, replacements: dict[int, str]) -> bytes:
 
 
 class TranslationReview:
-    def __init__(self,source,translated,issues,target_ids,output_dir,llm_json,glossary_path=None,user_guidance=None,target_language='zh',source_evidence=None,*,screen_cue_ids=()):
+    def __init__(self,source,translated,issues,target_ids,output_dir,llm_json,glossary_path=None,user_guidance=None,target_language='zh',source_evidence=None,*,screen_cue_ids=(),chinese_style=False):
         from video_translate.translation_languages import target_language_code
         self.target_language=target_language_code(target_language)
+        self.chinese_style=chinese_style and self.target_language=='zh'
         self.source=Path(source).resolve();self.translated=Path(translated).resolve()
         self.root=Path(output_dir).resolve()
         if self.root.exists():raise FileExistsError('局部复核必须使用新目录，不能覆盖已有结果')
@@ -153,7 +156,10 @@ class TranslationReview:
             if type(radius) is not int or not 1<=radius<=12:raise ValueError('上下文窗口超出上限')
             result={}
             for cue_id in ids:
-                i=self.positions[cue_id];rows=self.rows[max(0,i-radius):min(len(self.rows),i+radius+1)]
+                cue_radius=radius
+                if (self.source_evidence or {}).get('cue_id')==cue_id and (self.source_evidence or {}).get('local_asr_candidates'):
+                    cue_radius=max(2,radius)  # Padded audio may contain words from the next two cues.
+                i=self.positions[cue_id];rows=self.rows[max(0,i-cue_radius):min(len(self.rows),i+cue_radius+1)]
                 self.views[str(cue_id)]=rows
                 for row in rows:self.observed[row['id']]=row
                 result[str(cue_id)]=rows
@@ -183,6 +189,10 @@ class TranslationReview:
                     if isinstance(text,str) and self.by_id[cue_id].get('screen_caption'):
                         from video_translate.agent.mixed_source import format_screen_translation
                         text=format_screen_translation(text)
+                        row={**row,'replacement':text}
+                    if isinstance(text,str) and self.chinese_style:
+                        from video_translate.agent.subtitle_style import chinese_line_endings
+                        text=chinese_line_endings(text)
                         row={**row,'replacement':text}
                     if not isinstance(text,str) or text==self.by_id[cue_id]['zh']:raise ValueError('revise必须有具体的最小改动')
                     entries=[*self.glossary.entries,*([self.glossary.program] if self.glossary.program else [])]
@@ -292,7 +302,7 @@ class TranslationReview:
         raise RuntimeError('局部复核已达到工具调用上限；未重翻整片，输入与复核记录已保存')
 
 
-def review_translation_cues(source,translated,issues,target_ids,output_dir,llm_json=None,glossary_path=None,user_guidance=None,target_language='zh',source_evidence=None,*,screen_cue_ids=()):
+def review_translation_cues(source,translated,issues,target_ids,output_dir,llm_json=None,glossary_path=None,user_guidance=None,target_language='zh',source_evidence=None,*,screen_cue_ids=(),chinese_style=False):
     if llm_json is None:
         from scripts.asr_review_agent import llm_json
-    return TranslationReview(source,translated,issues,target_ids,output_dir,llm_json,glossary_path,user_guidance,target_language,source_evidence,screen_cue_ids=screen_cue_ids).run()
+    return TranslationReview(source,translated,issues,target_ids,output_dir,llm_json,glossary_path,user_guidance,target_language,source_evidence,screen_cue_ids=screen_cue_ids,chinese_style=chinese_style).run()

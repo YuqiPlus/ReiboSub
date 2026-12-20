@@ -105,6 +105,61 @@ def test_smart_segmentation_respects_meaningful_whisper_segment_boundaries() -> 
     assert [cue.text for cue in cues] == ["첫 번째 문장입니다", "두 번째"]
 
 
+def test_full_sentence_fits_in_one_cue_even_across_asr_segments() -> None:
+    tokens = "Then you can put the spare keys in the top drawer.".split()
+    words = [_word(i, i*.22, (i+1)*.22, f" {t}", segment_id=i//4) for i,t in enumerate(tokens)]
+    cues = build_asr_v2_cues(words)
+    assert [cue.text for cue in cues] == [" ".join(tokens)]
+    assert cues[0].word_indexes == tuple(range(len(tokens)))
+    assert cues[0].end == words[-1].end
+
+
+def test_long_sentence_splits_after_a_clause_instead_of_after_an_article() -> None:
+    tokens = "After the bell rings, please gather your things and head to the main hall.".split()
+    words = [_word(i, i*.32, (i+1)*.32, f" {t}") for i,t in enumerate(tokens)]
+    cues = build_asr_v2_cues(words, max_duration=3.5, max_characters=60)
+    assert [cue.text for cue in cues] == [
+        "After the bell rings,", "please gather your things and head to the main hall.",
+    ]
+    assert tuple(i for c in cues for i in c.word_indexes) == tuple(range(len(tokens)))
+    assert cues[0].end <= cues[1].start
+
+
+def test_true_pause_and_speaker_change_still_split_with_no_punctuation() -> None:
+    words = [
+        _word(1, 0.0, 0.9, " La primera", speaker="A"), _word(2, 0.9, 1.5, " pregunta", speaker="Speaker ?"),
+        _word(3, 1.5, 2.4, " La segunda", speaker="B"), _word(4, 2.4, 3, " pregunta", speaker="B"),
+        _word(5, 4.2, 5, " Ahora sí", speaker="B")
+    ]
+    cues = build_asr_v2_cues(words)
+    assert [(c.speaker,c.text) for c in cues] == [
+        ("A","La primera pregunta"),("B","La segunda pregunta"),("B","Ahora sí")
+    ]
+    assert [(c.start,c.end) for c in cues] == [(0,1.5),(1.5,3),(4.2,5)]
+
+
+def test_name_and_decimal_periods_are_not_sentence_breaks() -> None:
+    words = [
+        _word(1, 0.0, 1.1, " Meet Dr. Lee and B.I.G. at"),
+        _word(2, 1.1, 1.45, " 9.30."),
+        _word(3, 1.45, 2.35, " Next question."),
+    ]
+    assert [c.text for c in build_asr_v2_cues(words)] == ["Meet Dr. Lee and B.I.G. at 9.30.", "Next question."]
+
+
+def test_wide_script_columns_and_article_boundary_are_not_just_character_count() -> None:
+    words = [_word(i,i*.2,(i+1)*.2,t) for i,t in enumerate(["可以", "看看", "窗外，", "然后", "再去", "隔壁。"])]
+    cues = build_asr_v2_cues(words, max_characters=16)
+    assert [c.text for c in cues] == ["可以看看窗外，", "然后再去隔壁。"]
+
+
+def test_adjacent_complete_sentences_repair_small_timing_overlap_without_dropping_text() -> None:
+    words = [_word(1,0,1.005," First sentence."), _word(2,.995,2," Second sentence.")]
+    cues = build_asr_v2_cues(words)
+    assert [c.text for c in cues] == ["First sentence.", "Second sentence."]
+    assert cues[0].end == cues[1].start == 1
+
+
 def test_short_cues_get_readable_timing_without_overlap() -> None:
     words = [
         _word(1, 0.0, 0.1, "네."),

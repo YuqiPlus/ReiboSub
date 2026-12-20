@@ -94,6 +94,15 @@ def test_screen_caption_revision_keeps_brackets_before_independent_check(inputs)
     assert [c.text for c in read_srt(Path(result['translated_srt']))]==['买礼物','[送给妈妈]','很有레이的风格','结束']
 
 
+def test_audio_review_always_includes_two_following_cues_without_authorizing_edits(inputs):
+    source,zh,out=inputs
+    evidence={'cue_id':2,'local_asr_candidates':[{'kind':'local_asr_candidate'},{'kind':'cue_audio_review_candidate'}]}
+    review=TranslationReview(source,zh,[],[2],out,lambda *a:None,source_evidence=evidence)
+    rows=review.execute('read_context',{'cue_ids':[2],'radius':1})['2']
+    assert [row['id'] for row in rows]==[1,2,3,4]
+    assert review.targets==[2]
+
+
 def test_uncertain_or_rejected_edits_are_not_applied(inputs):
     source,zh,out=inputs
     review=TranslationReview(source,zh,[],[2,3],out,lambda *a:approvals('uncertain'))

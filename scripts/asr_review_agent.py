@@ -464,19 +464,24 @@ def worker(args):
     if all((args.output/j['sample_id']/'retries'/f'{j["id"]}.{args.engine}.json').exists() for j in jobs):
         print('worker_cached',args.engine,len(jobs),flush=True)
         return
+    requested_device=getattr(args,'worker_device',None)
     if args.engine=='whisper':
         from video_translate.cache import configure_model_cache
         from video_translate.tools.transcribe_audio import ensure_cuda_library_path_ready
         configure_model_cache()
-        ensure_cuda_library_path_ready('cuda')
+        device='cpu' if requested_device=='cpu' else 'cuda'
+        ensure_cuda_library_path_ready(device)
         from faster_whisper import WhisperModel
-        model=WhisperModel('large-v3',device='cuda',compute_type='float16',local_files_only=True)
+        model=WhisperModel('large-v3',device=device,
+            device_index=int(requested_device.split(':')[-1]) if requested_device and ':' in requested_device else 0,
+            compute_type='int8' if device=='cpu' else 'float16',local_files_only=True,
+            **({'cpu_threads':4} if device=='cpu' else {}))
     else:
         import torch
         from qwen_asr import Qwen3ASRModel
         torch.set_num_threads(4)
-        model=Qwen3ASRModel.from_pretrained(str(ROOT/'models/asr3/Qwen3-ASR-1.7B'),
-            dtype=torch.bfloat16,device_map='cuda:0',attn_implementation='sdpa',
+        model=Qwen3ASRModel.from_pretrained(str(os.getenv('REIBOSUB_QWEN_MODEL') or ROOT/'models/asr3/Qwen3-ASR-1.7B'),
+            dtype=torch.bfloat16,device_map=requested_device or 'cuda:0',attn_implementation='sdpa',
             max_inference_batch_size=1,max_new_tokens=1024)
     results=[]
     for job in jobs:
@@ -1621,6 +1626,7 @@ def main():
     parser.add_argument('--manifest',type=Path)
     parser.add_argument('--output',type=Path,required=True)
     parser.add_argument('--engine',choices=['whisper','qwen'])
+    parser.add_argument('--worker-device',help='Operator-selected local worker device; e.g. cpu or cuda:0')
     parser.add_argument('--requests',type=Path)
     parser.add_argument('--answers',type=Path)
     parser.add_argument('--name-references',type=Path,help='Optional operator-checked public context references; never proof of audio truth')
@@ -1631,6 +1637,8 @@ def main():
     parser.add_argument('--qwen-python',type=Path,default=Path(os.environ.get('REIBOSUB_QWEN_PYTHON',
         str(Path(sys.prefix).parent/'reibosub-asr3/bin/python'))))
     args=parser.parse_args()
+    if args.worker_device and not re.fullmatch(r'cpu|cuda(?::[0-9]+)?',args.worker_device):
+        parser.error('--worker-device must be cpu or cuda:N')
     if args.command=='run':
         if not args.manifest: parser.error('run needs --manifest')
         run(args)

@@ -58,3 +58,18 @@ def test_result_must_match_the_single_received_question(state):
     reply_review.queue(state,1)
     with pytest.raises(ValueError,match='这一条'):
         reply_review.record(state,{'target_ids':[1,2]})
+
+
+def test_source_context_passes_both_audio_routes_within_current_source_and_cue(state):
+    short={'window':[0,1],'cues':[{'start':0.1,'end':0.5,'text':'안녕'}]}
+    wider={'engine':'whisper','window':[0,3],'source_id':'ocr_1','audio_path':'private.wav','text':'안녕 다음 문장이에요'}
+    state['audio_observations']=[short,{'window':[3,4],'cues':[]}]
+    state['evidence']={'1':[wider,wider,{**wider,'engine':'ocr'},
+                            {**wider,'source_id':'other'}, {**wider,'window':[2,3]},
+                            {**wider,'window':[float('nan'),3]}], '2':[wider]}
+    evidence=reply_review.source_context(state,1)['local_asr_candidates']
+    assert [row['kind'] for row in evidence]==['local_asr_candidate','cue_audio_review_candidate']
+    assert evidence[0]['cues']==short['cues']
+    assert evidence[1]['engine']=='whisper' and evidence[1]['text']==wider['text']
+    assert '不是候选正文的逐字时间' in evidence[1]['notice']
+    assert 'audio_path' not in evidence[1]

@@ -1,6 +1,7 @@
 """Lossless assembly of screen captions and a separately identified voice track."""
 import hashlib
 from pathlib import Path
+import re
 from uuid import uuid4
 
 from video_translate.models import SubtitleCue
@@ -39,26 +40,48 @@ def format_screen_translation(text: str) -> str:
     return format_screen_text(value)
 
 
+def layered(source: dict) -> bool:
+    return source.get('kind') == 'mixed' or source.get('pipeline') == 'hybrid23'
+
+
 def screen_cue_ids(source: dict) -> set[int]:
-    if source.get('kind')!='mixed':return set()
+    if not layered(source):return set()
     return set(source.get('mixed_provenance',{}).get('screen_cue_ids',[]))
 
 
+_CAPTION_LINE = re.compile(r"^\s*[\[［【].*[\]］】]\s*$")
+_ESCAPED_CAPTION_BREAK = re.compile(r"(?<=[\]］】])[ \t]*(?:\\r)?\\n[ \t]*")
+
+
+def overlay_only_ids(rows):
+    """Never wrap the dialogue of a shared caption + dialogue cue."""
+    return [row.index for row in rows if row.text.strip()
+            and all(_CAPTION_LINE.fullmatch(line) for line in row.text.strip().splitlines())]
+
+
 def format_translated_file(source: dict, translated: str) -> str:
-    """Restore missing brackets only when the provenance still maps to the translated cues."""
+    """Restore overlay layout, only on cues paired with the original mixed source."""
+    if not layered(source) or not source.get('mixed_provenance'):
+        return translated
     ids=screen_cue_ids(source)
-    if not ids:return translated
     original=read_srt(Path(source['path']));path=Path(translated);target=read_srt(path)
     if not ids<={c.index for c in original} or len(original)!=len(target) or any(
         (a.index,a.start,a.end)!=(b.index,b.start,b.end) for a,b in zip(original,target)
     ):
         return translated  # Leave mismatches to the existing structure verification.
     replacements={}
-    for cue in target:
-        if cue.index in ids and cue.text.strip():
-            formatted=format_screen_translation(cue.text)
+    for raw,cue in zip(original,target,strict=True):
+        formatted=cue.text
+        # A literal backslash-n in dialogue may be intentional. Decode only
+        # after a bracketed overlay where the original actually had line breaks.
+        if '\n' in raw.text and '\\n' in formatted and '\\n' not in raw.text:
+            parts=_ESCAPED_CAPTION_BREAK.split(formatted)
+            if len(parts)>1 and all(_CAPTION_LINE.fullmatch(p.split('\n')[-1]) for p in parts[:-1]):
+                formatted='\n'.join(parts)
+        if cue.index in ids and formatted.strip():
+            formatted=format_screen_translation(formatted)
             if not formatted:raise ValueError(f'第{cue.index}条画面文字只有类别标签，缺少译文内容')
-            if formatted!=cue.text:replacements[cue.index]=formatted
+        if formatted!=cue.text:replacements[cue.index]=formatted
     if not replacements:return translated
     from video_translate.agent.translation_review import replace_only_cue_text
     output=path.with_name(f'{path.stem}.screen_{uuid4().hex[:10]}.srt')

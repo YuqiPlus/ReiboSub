@@ -616,6 +616,7 @@ def run_focused_recovery_pass(
     *,
     media_duration: float,
     language: str | None,
+    multilingual: bool = False,
     hotwords: str,
     segment_id_offset: int,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, Any]]]:
@@ -646,6 +647,7 @@ def run_focused_recovery_pass(
         segment_iter, _focused_info = model.transcribe(
             normalized_audio,
             language=language,
+            **({"multilingual": True} if multilingual else {}),
             vad_filter=False,
             word_timestamps=True,
             hallucination_silence_threshold=1.0,
@@ -828,6 +830,8 @@ def transcribe_audio_v2(
     hotwords: str = "",
     initial_prompt: str = "",
     recovery_enabled: bool = True,
+    continuous_primary: bool = False,
+    multilingual: bool = False,
 ) -> dict[str, Path]:
     input_media = input_media.expanduser().resolve()
     output_dir = output_dir.expanduser().resolve()
@@ -858,7 +862,8 @@ def transcribe_audio_v2(
         )
         model = WhisperModel(model_size, device=device, compute_type=compute_type)
     common_transcribe_options = {
-        "language": normalize_language(language),
+        "language": None if multilingual else normalize_language(language),
+        **({"multilingual": True} if multilingual else {}),
         "word_timestamps": True,
         "hallucination_silence_threshold": 2.0,
         "beam_size": 5,
@@ -868,9 +873,9 @@ def transcribe_audio_v2(
     }
     segment_iter, raw_info = model.transcribe(
         str(input_media),
-        vad_filter=True,
-        vad_parameters=DEFAULT_VAD_PARAMETERS,
-        condition_on_previous_text=True,
+        vad_filter=not continuous_primary,
+        vad_parameters=DEFAULT_VAD_PARAMETERS if not continuous_primary else None,
+        condition_on_previous_text=not (continuous_primary or multilingual),
         **common_transcribe_options,
     )
     segments = list(segment_iter)
@@ -890,6 +895,8 @@ def transcribe_audio_v2(
         "hotwords_enabled": bool(hotwords.strip()),
         "initial_prompt_enabled": bool(initial_prompt.strip()),
         "recovery_enabled": bool(recovery_enabled),
+        "continuous_primary": bool(continuous_primary),
+        "multilingual": bool(multilingual),
         "focused_recovery_enabled": bool(recovery_enabled),
     }
 
@@ -968,7 +975,8 @@ def transcribe_audio_v2(
                 decoded_audio,
                 unresolved_regions,
                 media_duration=float(info["duration"]),
-                language=normalize_language(language),
+                language=None if multilingual else normalize_language(language),
+                **({"multilingual": True} if multilingual else {}),
                 hotwords=hotwords,
                 segment_id_offset=focused_segment_offset,
             )
@@ -1131,6 +1139,10 @@ def main() -> None:
     parser.add_argument("--compute-type", default=DEFAULT_COMPUTE_TYPE)
     parser.add_argument("--hotwords", default="")
     parser.add_argument("--initial-prompt", default="")
+    parser.add_argument("--multilingual", action="store_true",
+                        help="Detect language per segment instead of forcing one language on the whole audio.")
+    parser.add_argument("--continuous-primary", action="store_true",
+                        help="Do not use VAD to cut the first pass; useful for short audio with interrupted or weak speech.")
     parser.add_argument(
         "--no-recovery",
         action="store_true",
@@ -1147,6 +1159,8 @@ def main() -> None:
         hotwords=args.hotwords,
         initial_prompt=args.initial_prompt,
         recovery_enabled=not args.no_recovery,
+        continuous_primary=args.continuous_primary,
+        multilingual=args.multilingual,
     )
 
 

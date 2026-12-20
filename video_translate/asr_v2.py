@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import math
 import re
+import unicodedata
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -13,6 +15,7 @@ from video_translate.tools.diarize_speakers import SpeakerTurn, UNKNOWN_SPEAKER
 
 
 ASR_V2_VERSION = "2.2"
+ASR_V2_SEGMENTATION = "sentence_first_v1"
 SENTENCE_END_RE = re.compile(r"[.!?。！？…][\"'”’）)\]}】》」』]*$")
 SENTENCE_BOUNDARY_RE = re.compile(r"[.!?。！？…]+[\"'”’）)\]}】》」』]*")
 MIN_CUE_DISPLAY_SECONDS = 0.8
@@ -30,11 +33,18 @@ MICRO_CUE_MAX_DURATION_SECONDS = 0.4
 MICRO_CUE_MAX_GAP_SECONDS = 0.12
 MICRO_CUE_MERGED_MAX_DURATION_SECONDS = 1.5
 MICRO_CUE_MERGED_MAX_CHARACTERS = 14
-SEGMENT_BOUNDARY_MIN_DURATION_SECONDS = 2.2
-SEGMENT_BOUNDARY_MIN_CHARACTERS = 18
 HARD_SILENCE_GAP_SECONDS = 0.75
-SOFT_SILENCE_MIN_DURATION_SECONDS = 1.0
-SOFT_SILENCE_MIN_CHARACTERS = 8
+MAX_CUE_SECONDS = 6.0
+MAX_CUE_COLUMNS = 80  # Roughly two lines: ASCII columns, not Unicode code points.
+_WEAK_LATIN_TAIL = re.compile(
+    r"\b(?:the|a|an|to|and|or|but|of|with|for|from|in|on|at|by|as|my|your|his|her|our|their|its)\s*$", re.I
+)
+_LATIN_ABBREVIATION = re.compile(
+    r"(?:\b(?:[A-Z]\.){2,}|\b(?:Mr|Mrs|Ms|Dr|Prof|St|Jr|Sr|vs|etc|e\.g|i\.e)\.)$"
+)
+_KOREAN_SENTENCE_END = re.compile(r"(?:습니다|습니까|입니다|입니까|이에요|예요|했어요|됐어요|였어요)$")
+_CLAUSE_END = re.compile(r"[,，;；:：、][\"'”’）)\]}】》」』]*$")
+_LEADING_PUNCTUATION = re.compile(r"^[,，.。!?！？;；:：…%)）\]}】》」』’”]")
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,6 +176,7 @@ def _split_word_at_sentence_boundaries(word: AsrWord) -> list[AsrWord]:
         match.end()
         for match in SENTENCE_BOUNDARY_RE.finditer(text)
         if text[match.end() :].strip()
+        and not _embedded_period(text, match.start(), match.end())
     ]
     if not boundaries:
         return [word]
@@ -214,59 +225,105 @@ def _expand_sentence_words(words: list[AsrWord]) -> list[AsrWord]:
     ]
 
 
-def _speaker_changed(current: list[AsrWord], word: AsrWord) -> bool:
-    current_speaker = current[-1].speaker if current else ""
+def _embedded_period(text: str, start: int, end: int) -> bool:
+    if text[start:end] != ".":
+        return False
+    prefix = text[:end]
+    suffix = text[end:]
+    # Decimal numbers, dotted names and titles aren't spoken sentence endings.
     return bool(
-        current
-        and current_speaker
-        and word.speaker
-        and current_speaker != word.speaker
+        _LATIN_ABBREVIATION.search(prefix)
+        or (start > 0 and re.fullmatch(r"[A-Za-z0-9]", text[start-1])
+            and re.match(r"[A-Za-z0-9]", suffix))
+        or (re.search(r"\b[A-Z]\.$", prefix) and re.match(r"\s*[A-Z]\.", suffix))
     )
 
 
-def _should_break_before(
-    current: list[AsrWord],
-    word: AsrWord,
-    *,
-    max_duration: float,
-    max_characters: int,
-    silence_gap: float,
-) -> bool:
-    if not current:
+def _sentence_ended(left: AsrWord, right: AsrWord) -> bool:
+    text = left.text.rstrip()
+    match = SENTENCE_END_RE.search(text)
+    if not match:
         return False
-    if _speaker_changed(current, word):
-        return True
-    gap = word.start - current[-1].end
-    if gap >= silence_gap:
-        current_text = _joined_text(current)
-        current_duration = current[-1].end - current[0].start
-        if (
-            gap >= HARD_SILENCE_GAP_SECONDS
-            or current_duration >= SOFT_SILENCE_MIN_DURATION_SECONDS
-            or len(current_text) >= SOFT_SILENCE_MIN_CHARACTERS
-            or SENTENCE_END_RE.search(current_text)
-        ):
-            return True
-    if current[-1].segment_id != word.segment_id:
-        current_duration = current[-1].end - current[0].start
-        if (
-            (gap >= 0.3 and current_duration >= 0.8)
-            or current_duration >= SEGMENT_BOUNDARY_MIN_DURATION_SECONDS
-            or len(_joined_text(current)) >= SEGMENT_BOUNDARY_MIN_CHARACTERS
-            or SENTENCE_END_RE.search(_joined_text(current))
-        ):
-            return True
-    if word.end - current[0].start > max_duration:
-        return True
-    proposed = _joined_text([*current, word])
-    return len(proposed) > max_characters and len(_joined_text(current)) >= max(8, max_characters // 3)
+    if match.group().startswith(".") and not text.endswith("..."):
+        period = match.start()
+        if _embedded_period(text[:period+1] + right.text, period, period+1):
+            return False
+    return True
+
+
+def _same_lexical_word(left: AsrWord, right: AsrWord) -> bool:
+    # Whisper sometimes supplies B. + I. + G., K + -Pop, or a number and
+    # its fraction as separate tokens with no space.
+    return (not right.text[:1].isspace()
+            and bool(re.search(r"[A-Za-z0-9.\-]$", left.text))
+            and bool(re.match(r"[A-Za-z0-9'’.\-]", right.text)))
+
+
+def _display_columns(text: str) -> int:
+    return sum(2 if unicodedata.east_asian_width(c) in {"F", "W"} else 1
+               for c in text if not unicodedata.combining(c) and unicodedata.category(c) != "Cf")
+
+
+def _break_cost(left: AsrWord, right: AsrWord) -> float:
+    text = left.text.rstrip()
+    if _same_lexical_word(left, right) or _LEADING_PUNCTUATION.match(right.text.lstrip()):
+        return 14.0
+    if _WEAK_LATIN_TAIL.search(text):
+        return 7.0
+    gap = max(0.0, right.start - left.end)
+    if _CLAUSE_END.search(text) or _KOREAN_SENTENCE_END.search(text):
+        return 0.0
+    return max(0.0, 3.0 - min(gap, 0.35) * 7 - (0.45 if left.segment_id != right.segment_id else 0.0))
+
+
+def _partition_utterance(
+    words: list[AsrWord], *, max_duration: float, max_columns: int
+) -> list[list[AsrWord]]:
+    """Keep a readable full utterance; for long ones, score all feasible breaks."""
+    if not words:
+        return []
+    if (max(w.end for w in words) - words[0].start <= max_duration
+            and _display_columns(_joined_text(words)) <= max_columns):
+        return [words]
+
+    count = len(words)
+    widths = [max(1, _display_columns(w.text.rstrip())) for w in words]
+    edges = [_break_cost(a, b) for a, b in zip(words, words[1:])] + [0.0]
+    costs = [math.inf] * count + [0.0]
+    following = [0] * count
+    for first in range(count-1, -1, -1):
+        columns = 0
+        end = words[first].end
+        for last in range(first, count):
+            columns += (max(1, _display_columns(words[last].text.strip()))
+                        if last == first else widths[last])
+            end = max(end, words[last].end)
+            seconds = end - words[first].start
+            # A recognizer may hand us an indivisible token that is already
+            # long. Keep it instead of losing text or inventing timestamps.
+            if last > first and (seconds > max_duration + 1e-8 or columns > max_columns):
+                break
+            cost = 12.0 + edges[last] + costs[last+1]
+            if last == first:
+                cost += 2.0
+            cost += max(0.0, 1.35 - seconds)*3.5
+            if cost <= costs[first]:
+                costs[first], following[first] = cost, last+1
+    chunks = []
+    first = 0
+    while first < count:
+        last = following[first]
+        chunks.append(words[first:last])
+        first = last
+    return chunks
 
 
 def _cue_from_words(index: int, words: list[AsrWord]) -> AsrV2Cue:
     probabilities = [word.probability for word in words if word.probability is not None]
     average = sum(probabilities) / len(probabilities) if probabilities else None
     minimum = min(probabilities) if probabilities else None
-    speaker = next((word.speaker for word in words if word.speaker), "")
+    speaker = next((word.speaker for word in words if word.speaker and word.speaker != UNKNOWN_SPEAKER),
+                   next((word.speaker for word in words if word.speaker), ""))
     low_confidence = bool(
         average is not None
         and minimum is not None
@@ -275,7 +332,7 @@ def _cue_from_words(index: int, words: list[AsrWord]) -> AsrV2Cue:
     return AsrV2Cue(
         index=index,
         start=max(0.0, words[0].start),
-        end=max(words[0].start + 0.01, words[-1].end),
+        end=max(words[0].start + 0.01, max(word.end for word in words)),
         text=_joined_text(words),
         speaker=speaker,
         word_indexes=tuple(word.index for word in words),
@@ -418,49 +475,70 @@ def stabilize_cue_timeline(
                 end=max(start + 0.01, end),
             )
         )
+    # Adjacent recognizer tokens can share a few milliseconds at a split.
+    # Meet at the midpoint without discarding a word or masking real overlap.
+    for position in range(1, len(stabilized)):
+        left, right = stabilized[position-1:position+1]
+        if 0 < left.end-right.start <= 0.050 + 1e-8:
+            seam = round((left.end+right.start)/2, 3)
+            if left.start+0.001 <= seam <= right.end-0.001:
+                stabilized[position-1] = replace(left, end=seam)
+                stabilized[position] = replace(right, start=seam)
     return stabilized
 
 
 def build_asr_v2_cues(
     words: list[AsrWord],
     *,
-    max_duration: float = 4.5,
-    max_characters: int = 30,
+    max_duration: float = MAX_CUE_SECONDS,
+    max_characters: int = MAX_CUE_COLUMNS,
     silence_gap: float = 0.45,
     min_sentence_duration: float = 0.45,
 ) -> list[AsrV2Cue]:
+    """Break speech at actual sentence/turn/silence boundaries before considering density.
+
+    max_characters measures estimated display columns (wide characters count twice).
+    """
     ordered = sorted(
         (
             word
-            for word in _expand_sentence_words(words)
+            for word in _expand_sentence_words([
+                word for word in words
+                if word.text.strip() and math.isfinite(word.start) and math.isfinite(word.end) and word.end > word.start
+            ])
             if word.text.strip() and word.end > word.start
         ),
         key=lambda word: (word.start, word.end, word.index),
     )
     cues: list[AsrV2Cue] = []
     current: list[AsrWord] = []
+    speaker = ""
 
     def flush() -> None:
-        if not current:
-            return
-        cue = _cue_from_words(len(cues) + 1, list(current))
-        if cue.text:
-            cues.append(cue)
+        nonlocal speaker
+        for chunk in _partition_utterance(current,max_duration=max_duration,max_columns=max_characters):
+            cues.append(_cue_from_words(len(cues)+1, chunk))
         current.clear()
+        speaker = ""
 
     for word in ordered:
-        if _should_break_before(
-            current,
-            word,
-            max_duration=max_duration,
-            max_characters=max_characters,
-            silence_gap=silence_gap,
-        ):
-            flush()
+        known_speaker = word.speaker if word.speaker != UNKNOWN_SPEAKER else ""
+        if current:
+            previous = current[-1]
+            gap = word.start - previous.end
+            segment_changed = previous.segment_id != word.segment_id
+            completed = _sentence_ended(previous, word)
+            closed_korean = bool(_KOREAN_SENTENCE_END.search(previous.text.rstrip()))
+            if (
+                (speaker and known_speaker and speaker != known_speaker)
+                or gap >= max(silence_gap, HARD_SILENCE_GAP_SECONDS)
+                or (completed and previous.end-current[0].start >= min_sentence_duration)
+                or (gap >= silence_gap and _break_cost(previous, word) < 5 and previous.end-current[0].start >= 0.8)
+                or (segment_changed and closed_korean)
+            ):
+                flush()
         current.append(word)
-        duration = current[-1].end - current[0].start
-        if duration >= min_sentence_duration and SENTENCE_END_RE.search(_joined_text(current)):
-            flush()
+        speaker = known_speaker or speaker
     flush()
     return stabilize_cue_timeline(cues)
 
@@ -588,6 +666,7 @@ def write_asr_v2_outputs(
         json.dumps(
             {
                 "version": ASR_V2_VERSION,
+                "segmentation": ASR_V2_SEGMENTATION,
                 "speaker_aligned": include_speaker,
                 "chinese_script": script,
                 "cues": [cue.to_dict() for cue in cues],

@@ -156,7 +156,8 @@ def test_main_route_with_captions_skips_video_download_ocr_and_asr(runtime,monke
     assert Path(session.result['translated_srt']).is_file()
 
 
-def test_mixed_source_translation_preserves_screen_brackets_in_srt_and_bcc(runtime):
+@pytest.mark.parametrize('kind,pipeline', [('mixed',None), ('ocr','hybrid23')])
+def test_mixed_source_translation_preserves_screen_brackets_in_srt_and_bcc(runtime, kind, pipeline):
     import hashlib
     import json
     from video_translate.subtitle.delivery import export_bcc
@@ -166,7 +167,7 @@ def test_mixed_source_translation_preserves_screen_brackets_in_srt_and_bcc(runti
     source=r.root/'source.mixed.srt'
     write_srt([SubtitleCue(1,0,3,'[제목]'),SubtitleCue(2,1,2,'안녕하세요'),
                SubtitleCue(3,3,4,'[첫 줄][둘째 줄]'),SubtitleCue(4,4,5,'[편지]')],source)
-    info=r.add_source(source,'mixed',mixed_provenance={'screen_cue_ids':[1,3,4]})
+    info=r.add_source(source,kind,pipeline=pipeline,mixed_provenance={'screen_cue_ids':[1,3,4]})
     r.state['selected']=info['source_id']
     glossary=r.root/'approved.yaml';glossary.write_text('characters: []\n',encoding='utf-8')
     r.state['glossary_review']={'human_approved':True,'snapshot_path':str(glossary),
@@ -187,6 +188,46 @@ def test_mixed_source_translation_preserves_screen_brackets_in_srt_and_bcc(runti
     assert target!=model_output and read_srt(model_output)[0].text=='标题'
     assert [(c.start,c.end,c.text) for c in read_srt(target)]==expected
     assert [(c['from'],c['to'],c['content']) for c in json.loads(export_bcc(target).read_text())['body']]==expected
+
+
+def test_agent_screen_review_is_available_before_glossary_and_preserves_existing_translation(runtime,monkeypatch):
+    from video_translate.agent import screen_cue_review
+    from video_translate.subtitle.srt import read_srt
+    r,session,app,calls=runtime
+    r.state['controller_version']=2
+    path=r.root/'ocr.srt';write_srt([SubtitleCue(1,0,2,'말\n팀 이름')],path)
+    video=r.root/'video.mp4';video.write_bytes(b'video')
+    info=r.add_source(path,'ocr');r.state.update(selected=info['source_id'],probe={'duration':9},media=str(video))
+    app.ocr_preview_frame=lambda p:pytest.fail('The vision tool is mocked')
+    r.execute('inspect',{})
+    mock={'findings':[{'cue_id':1,'before':'말\n팀 이름','object_quotes':['팀 이름'],'after':'말'}],
+          'report':'fake-receipt','source_sha256':screen_cue_review.hashlib.sha256(path.read_bytes()).hexdigest()}
+    monkeypatch.setattr(screen_cue_review,'review',lambda *args,**kw:mock)
+    assert 'review_screen_cues' in {t.name for t in agent.ready(r.state)}
+    r.execute('review_screen_cues',{'cue_ids':[1]})
+    assert 'glossary' not in {t.name for t in agent.ready(r.state)}
+    r.state['translated']=str(r.root/'already-translated.srt')
+    assert 'apply_screen_cue_review' not in {t.name for t in agent.ready(r.state)}
+    with pytest.raises(ValueError):r.execute('apply_screen_cue_review',{})
+    r.state.pop('translated')
+    report=r.execute('apply_screen_cue_review',{})
+    assert report['changed_cue_ids']==[1] and 'inspection' not in r.state
+    assert read_srt(Path(r.selected()['path']))[0].text=='말'
+    assert read_srt(path)[0].text=='말\n팀 이름' and calls==[]
+
+
+def test_repeated_ocr_evidence_is_checked_before_seeding_glossary(runtime):
+    r,_,_,_=runtime;r.state['controller_version']=2
+    path=r.root/'ocr.srt';write_srt([SubtitleCue(i,i,i+.9,'사장님이 누구니') for i in range(1,5)],path)
+    video=r.root/'video.mp4';video.write_bytes(b'video')
+    info=r.add_source(path,'ocr');r.state.update(selected=info['source_id'],probe={'duration':9},media=str(video))
+    r.execute('inspect',{})
+    tools={t.name for t in agent.ready(r.state)}
+    assert 'review_screen_cues' in tools and 'glossary' not in tools
+    with pytest.raises(agent.EvidenceRequired,match='核查代表'):
+        r.execute('glossary',{})
+    r.state['screen_cue_attempted_sources']=[info['source_id']]
+    assert 'glossary' in {t.name for t in agent.ready(r.state)}
 
 
 def test_chinese_to_english_agent_waits_for_human_terms_then_translates_and_verifies(runtime, monkeypatch):
@@ -679,6 +720,22 @@ def test_chinese_question_is_not_checked_as_source_evidence_or_saved_as_korean(r
     assert calls==[]
 
 
+def test_source_reply_is_saved_against_the_question_without_editing_subtitles(runtime):
+    from video_translate.agent import subtitle_questions
+    r,session,app,_=runtime
+    path=r.root/'candidate.srt';write_srt([SubtitleCue(1,0,2,'보고 싶어')],path)
+    question={'source_id':'captions_1','cue_id':1,'message':'这句是对白吗？','question_type':'source'}
+    r.state.update(sources={'captions_1':{'path':str(path),'kind':'captions'}},
+                   pending_question=question)
+    r.save(); app.get_agent_session=lambda _sid:None
+    before=path.read_bytes()
+    agent.run(session,app,{'clue':'有轻声对白，不是歌词'})
+    saved=read_json(r.path)
+    matched=subtitle_questions.answered_sources(saved)[('cue','captions_1',1)]
+    assert matched['clue']=='有轻声对白，不是歌词' and matched['message']==question['message']
+    assert saved['user_confirmations']=={} and not saved.get('pending_question') and path.read_bytes()==before
+
+
 def test_human_reply_forces_one_scoped_review_then_concludes_without_reasking(runtime,monkeypatch):
     import hashlib
     from scripts import asr_review_agent
@@ -891,8 +948,9 @@ def test_screen_first_agent_runs_ocr_then_waits_for_glossary_not_asr(runtime,mon
                 'image_data_url':'data:image/jpeg;base64,'+base64.b64encode(b'fake fixture frame').decode(),
                 'ocr_analysis':{'accepted':[{'text':'화면 자막','bbox':[10,70,90,80]}]}}
     app.ocr_preview_frame=preview
-    monkeypatch.setattr(vision,'analyze',lambda *a:{'has_burned_subtitles':True,
-        'subtitle_regions':[[.1,.65,.9,.85]],'summary_zh':'抽样画面有内嵌字幕','exclusion_proposals':[]})
+    monkeypatch.setattr(vision,'analyze',lambda *a,**k:{'has_burned_subtitles':True,
+        'subtitle_regions':[[.1,.65,.9,.85]],'summary_zh':'抽样画面有内嵌字幕','exclusion_proposals':[],
+        **({'screen_text_role':'dialogue'} if k.get('review_roles') else {})})
     def ocr(payload):
         assert payload['ocr_crop_left_ratio']==payload['ocr_crop_right_ratio']==0
         assert payload['ocr_crop_top_ratio']<=.45 and payload['ocr_crop_bottom_ratio']==0
@@ -917,7 +975,7 @@ def test_screen_first_agent_runs_ocr_then_waits_for_glossary_not_asr(runtime,mon
         item.result['glossary_path']=str(glossary)
     app._agent_generate_glossary_review=prepare_glossary
     commands=iter([goal_call('probe'),goal_call('download'),
-        goal_call('sample_frames',{'times':[1,6,12,18]}),goal_call('analyze_frames'),
+        goal_call('sample_frames',{'times':[1,6,12,18]}),goal_call('analyze_frames'),goal_call('review_screen_roles'),
         goal_call('ocr_trial',{'use_exclusion':False}),goal_call('ocr'),goal_call('refine_screen_ocr'),goal_call('finalize_screen_ocr'),
         goal_call('select_source',{'source_id':'ocr_1'}),goal_call('inspect'),goal_call('glossary')])
     monkeypatch.setattr(asr_review_agent,'llm_json',lambda *a:next(commands))
@@ -927,7 +985,7 @@ def test_screen_first_agent_runs_ocr_then_waits_for_glossary_not_asr(runtime,mon
     assert session.result['source_kind']=='ocr' and saved['selected']=='ocr_1'
     assert calls==['video_download','ocr','ocr_refine'] and not agent.glossary_approved(saved)
     assert [e['tool'] for e in saved['events']]==['probe','download','sample_frames','analyze_frames',
-        'ocr_trial','ocr','refine_screen_ocr','finalize_screen_ocr','select_source','inspect','glossary']
+        'review_screen_roles','ocr_trial','ocr','refine_screen_ocr','finalize_screen_ocr','select_source','inspect','glossary']
     assert 'translated_srt' not in session.result
 
 
@@ -1046,6 +1104,223 @@ def test_goal_controller_selects_frame_times_and_invalidates_stale_masks(runtime
     with pytest.raises(ValueError,match='重复'):agent.validate_call(call,r.state)
     for times in ([101],[-1],[True],[float('nan')],[]):
         with pytest.raises(ValueError):agent.validate_call({'tool':'sample_frames','args':{'times':times}},r.state)
+
+
+@pytest.mark.parametrize('texts', [[], [{'text':'혜연: 각자 메시지를 쓰자고','confidence':.99,'bbox':[0,80,100,95]}]])
+def test_failed_vision_can_probe_saved_frames_but_cannot_select_audio_or_start_full_ocr(runtime,monkeypatch,texts):
+    from video_translate.agent import screen_source_policy as policy
+    r,session,app,_=runtime
+    frames=[]
+    for t in (1,6,12,18):
+        path=r.root/f'saved-{t}.jpg';path.write_bytes(b'image')
+        frames.append({'path':str(path),'time_seconds':t,'width':100,'height':100})
+    r.state.update(controller_version=2,screen_source_policy_version=1,probe={'duration':20},
+                   media='/owned/video.mp4',frames=frames,frame_history=frames)
+    def broken(*a):raise vision.VisionAnalysisError('画面分析返回格式错误')
+    monkeypatch.setattr(vision,'analyze',broken)
+    with pytest.raises(vision.VisionAnalysisError):r.execute('analyze_frames',{})
+    names=lambda:{t.name for t in agent.ready(r.state)}
+    assert 'analyze_frames' not in names() and 'ocr_trial' in names()
+    with pytest.raises(ValueError,match='不能自动排除Logo'):
+        agent.validate_call({'tool':'ocr_trial','args':{'use_exclusion':True}},r.state)
+    reads=[]
+    app._load_cv2_for_preview=lambda:SimpleNamespace(imread=lambda p:(reads.append(p) or object()))
+    app._ocr_preview_analysis=lambda *a,**k:{'accepted':texts}
+    app.ocr_preview_frame=lambda *a:pytest.fail('必须复用原始帧，不重新抽帧')
+    result=r.execute(*agent.validate_call({'tool':'ocr_trial','args':{'use_exclusion':False}},r.state))
+    assert reads==[f['path'] for f in frames] and result['accepted'] is False
+    assert 'analyze_frames' in names() and not names()&{'ocr','asr','select_source','translate'}
+    assert policy.assessment(r.state)['status']=='unknown' and not r.state.get('vision')
+    seen=[]
+    def recovered(frames,root,observations):
+        seen.append(observations)
+        return {'has_burned_subtitles':True,'subtitle_regions':[[0,.8,1,.95]],'exclusion_proposals':[]}
+    monkeypatch.setattr(vision,'analyze',recovered)
+    r.execute('analyze_frames',{})
+    assert seen==[r.state['frame_text_observations']]
+    assert policy.assessment(r.state)['status']=='present' and 'asr' not in names()
+    assert 'ocr' not in names()  # Need a new, successful crop/mask trial first.
+
+
+def test_controller_recovers_visual_protocol_error_without_duplicate_trial_rejection(runtime,monkeypatch):
+    from scripts import asr_review_agent
+    class EndOfTest(Exception):pass
+    r,session,app,_=runtime
+    frames=[]
+    for t in (1,6,12,18):
+        path=r.root/f'controller-{t}.jpg';path.write_bytes(b'image')
+        frames.append({'path':str(path),'time_seconds':t,'width':100,'height':100})
+    video=r.root/'video.mp4';video.write_bytes(b'completed-video')
+    r.state.update(controller_version=2,screen_source_policy_version=1,probe={'duration':20},
+                   media=str(video),frames=frames,frame_history=frames)
+    r.save();seen=[]
+    def analyze(*args):
+        seen.append(args)
+        if len(seen)==1:raise vision.VisionAnalysisError('画面分析返回格式错误，一次纠正仍失败')
+        assert args[2]['frames']
+        return {'has_burned_subtitles':True,'subtitle_regions':[[0,.8,1,.95]],'exclusion_proposals':[]}
+    monkeypatch.setattr(vision,'analyze',analyze)
+    boxes=[{'text':'혜연: 각자 메시지를 쓰자고','confidence':.99,'bbox':[0,80,100,95]}]
+    app._load_cv2_for_preview=lambda:SimpleNamespace(imread=lambda _:object())
+    app._ocr_preview_analysis=lambda *a,**k:{'accepted':boxes}
+    app.ocr_preview_frame=lambda p:{'width':100,'height':100,'ocr_analysis':{'accepted':boxes}}
+    choices=iter([goal_call('analyze_frames'),goal_call('ocr_trial',{'use_exclusion':False},refs=['event:3'])])
+    def planner(*args):
+        try:return next(choices)
+        except StopIteration:raise EndOfTest()
+    monkeypatch.setattr(asr_review_agent,'llm_json',planner)
+    with pytest.raises(EndOfTest):agent.run(session,app)
+    saved=read_json(r.path)
+    assert [(e['tool'],e['status']) for e in saved['events']]==[
+        ('analyze_frames','rejected_or_failed'),('ocr_trial','done'),('analyze_frames','done'),('ocr_trial','done')]
+    assert saved['trial']['accepted'] and saved['consecutive_tool_errors']==0 and not saved.get('internal_error')
+    assert saved['counts']=={'analyze_frames':2,'ocr_trial':2}
+
+
+def test_visual_recovery_uses_new_frames_after_same_batch_with_ocr_fails():
+    from video_translate.agent import screen_source_policy as policy
+    frames=[{'path':f'{t}.jpg','time_seconds':t} for t in (1.2,6.2,12.6,18.4)]
+    state={'controller_version':2,'screen_source_policy_version':1,'probe':{'duration':20},
+           'language':'korean','media':'video.mp4','frames':frames,'frame_history':frames,
+           'failed_vision_inputs':[],
+           'counts':{'sample_frames':1,'transcribe_clip':4}}
+    def tools():return {t.name for t in agent.ready(state)}
+    state['failed_vision_inputs'].append(vision.input_key(state))
+    assert 'transcribe_clip' not in tools()
+    with pytest.raises(ValueError,match='局部听音不能替代画面判断'):
+        agent.validate_call({'tool':'transcribe_clip','args':{'start':0,'end':8}},state)
+    assert policy.vision_recovery_call(state,tools())['tool']=='ocr_trial'
+    state['frame_text_observations']={'frame_paths':[f['path'] for f in frames],'frames':[]}
+    assert policy.vision_recovery_call(state,tools())['tool']=='analyze_frames'
+    state['failed_vision_inputs'].append(vision.input_key(state))
+    call=policy.vision_recovery_call(state,tools())
+    _,args=agent.validate_call(call,state)
+    assert len(args['times'])==4 and args['times'][-1]-args['times'][0]>=12
+    assert all(abs(t-f['time_seconds'])>=.05 for t in args['times'] for f in frames)
+    state['frames']=[{'path':f'{t}.jpg','time_seconds':t} for t in args['times']]
+    state.pop('frame_text_observations')
+    assert policy.vision_recovery_call(state,tools())['tool']=='analyze_frames'
+
+
+def test_larger_resumable_work_slice_and_local_audio_budget():
+    assert agent.WORK_SLICE_STEPS==64
+    assert agent.within_budget({'counts':{'transcribe_clip':15}},'transcribe_clip')
+    assert not agent.within_budget({'counts':{'transcribe_clip':16}},'transcribe_clip')
+
+
+def test_explicit_retry_rearms_only_legacy_failed_trials_once_without_resetting_counts(runtime):
+    r,session,app,_=runtime
+    video=Path(app._agent_ensure_project_video(session,{},phase='test')['input_video'])
+    r.state.update(controller_version=2,screen_source_policy_version=1,probe={'duration':20},media=str(video),
+        counts={'download':2,'ocr_trial':2,'transcribe_clip':4},consecutive_tool_errors=3,
+        vision={'has_burned_subtitles':True,'subtitle_regions':[[0,.8,1,.95]]},
+        frames=[{'path':'frame.jpg','time_seconds':1}],
+        events=[{'tool':'ocr_trial','status':'rejected_or_failed','error_kind':'RuntimeError'} for _ in range(2)])
+    from video_translate.agent import screen_source_policy
+    screen_source_policy.observe(r.state,[{'path':f'frame-{t}.jpg','time_seconds':t} for t in (1,6,12,18)],r.state['vision'])
+    counts=dict(r.state['counts']);r.prepare_explicit_retry()
+    assert r.state['counts']==counts and r.state['recovery_allowances']=={'ocr_trial':2}
+    assert 'ocr_trial' in {t.name for t in agent.ready(r.state)} and r.state['consecutive_tool_errors']==0
+    r.state['counts']['ocr_trial']=4
+    r.prepare_explicit_retry()
+    assert r.state['recovery_allowances']=={'ocr_trial':2} and not agent.within_budget(r.state,'ocr_trial')
+
+
+def test_legacy_oversize_retry_needs_a_matching_audit_and_only_rearms_once(runtime):
+    r,_,_,_=runtime
+    r.state.update(ocr_raw={'tracks_sha256':'raw'},counts={'ocr':1,'refine_screen_ocr':2},
+                   events=[{'tool':'refine_screen_ocr','reason':'候选审核后仍超过3000条轨迹','status':'rejected_or_failed'}])
+    folder=r.root/'ocr_candidates_legacy';folder.mkdir()
+    report=folder/'candidate-review.json'
+    import json
+    def evidence(sha):
+        report.write_text(json.dumps({'version':1,'raw_sha256':sha,'groups':[],'quarantined_ids':[],'decisions':[]}))
+    evidence('wrong');r.prepare_explicit_retry()
+    assert not agent.within_budget(r.state,'refine_screen_ocr')
+    evidence('raw');r.prepare_explicit_retry()
+    assert r.state['counts']=={'ocr':1,'refine_screen_ocr':2}
+    assert agent.within_budget(r.state,'refine_screen_ocr')
+    r.state['counts']['refine_screen_ocr']=3;r.prepare_explicit_retry()
+    assert not agent.within_budget(r.state,'refine_screen_ocr')
+    assert sum(e['tool']=='ocr_window_recovery' for e in r.state['events'])==1
+
+
+def test_work_slice_waits_and_continues_without_repeating_probe(runtime,monkeypatch):
+    from scripts import asr_review_agent
+    r,session,app,_=runtime
+    requests=[]
+    phases=[]
+    session.result.update(task_id='task',run_generation=1)
+    app._update_task_fields=lambda task,values,**_:phases.append(values['current_stage'])
+    def model(root,name,task,instruction,data):
+        requests.append({row['name'] for row in data['available_tools']})
+        if len(requests)==1:
+            return {'tool':'probe','args':{}}
+        return {'tool':'captions','args':{'index':0}}
+    monkeypatch.setattr(agent,'WORK_SLICE_STEPS',1)
+    monkeypatch.setattr(asr_review_agent,'llm_json',model)
+    agent.run(session,app)
+    assert session.status=='waiting' and session.phase=='autonomous_checkpoint'
+    assert session.question['options']==[]
+    saved=read_json(r.path)
+    assert saved['counts']=={'probe':1} and not saved.get('internal_error')
+    assert saved['work_checkpoint']['event_count']==1
+
+    # Opening a saved task (including after a server restart) is not consent
+    # to spend another slice or send another model request.
+    session.status='running'
+    agent.run(session,app)
+    assert session.status=='waiting' and len(requests)==1
+    session.status='running'
+    agent.retry(session,app)
+    assert session.status=='waiting' and phases[-2:]==['autonomous_running','autonomous_checkpoint']
+    saved=read_json(r.path)
+    assert saved['counts']=={'probe':1,'captions':1} and saved['sources']['captions_1']
+    assert 'probe' not in requests[1] and 'retry_epoch' not in saved
+    assert [e['tool'] for e in saved['events']]==['probe','work_checkpoint_resume','captions']
+
+
+def test_legacy_budget_exhaustion_keeps_tool_limits_and_completed_evidence(runtime):
+    r,session,_,_=runtime
+    prior={'tool':'review_screen_cues','status':'done','digest':'prior-tool-input'}
+    evidence={'source_id':'ocr_3','findings':[{'cue_id':10,'object_quotes':['팀 이름']}]}
+    r.state.update(events=[prior],counts={'ocr':1,'review_screen_cues':3,'apply_screen_cue_review':1},
+        internal_error={'code':'tool_budget_exhausted'},screen_cue_reviews=[evidence],retry_epoch='old-identity')
+    r.prepare_explicit_retry()
+    saved=read_json(r.path)
+    assert saved['screen_cue_reviews']==[evidence] and saved['events'][0]==prior
+    assert saved['counts']=={'ocr':1,'review_screen_cues':3,'apply_screen_cue_review':1}
+    assert saved['retry_epoch']=='old-identity' and 'internal_error' not in saved
+    assert saved['events'][-1]['tool']=='work_checkpoint_resume'
+    assert session.result['autonomous_internal_error'] is None
+
+
+def test_resume_applies_confirmed_bib_text_cleanup_before_calling_planner(runtime,monkeypatch):
+    import hashlib
+    from scripts import asr_review_agent
+    from video_translate.subtitle.srt import read_srt
+    r,session,app,_=runtime
+    source=r.root/'screen.srt'
+    write_srt([SubtitleCue(1,0,2,'안녕하세요\n팀 이름')],source)
+    original=source.read_bytes()
+    video=app._agent_ensure_project_video(session,{},phase='test')['input_video']
+    r.state.update(controller_version=2,media=video,probe={'duration':20},
+        selected='ocr_1',sources={'ocr_1':{'path':str(source),'kind':'ocr'}},
+        inspection={'cues':[{'index':1,'start':0,'end':2,'text':'안녕하세요\n팀 이름'}],'issues':[]},
+        screen_cue_reviews=[{'source_id':'ocr_1','report':str(r.root/'checked.json'),
+            'source_sha256':hashlib.sha256(original).hexdigest(),
+            'findings':[{'cue_id':1,'object_quotes':['팀 이름']}]}],
+        counts={'ocr':1,'review_screen_cues':3,'apply_screen_cue_review':1},
+        internal_error={'code':'tool_budget_exhausted'})
+    r.save()
+    monkeypatch.setattr(agent,'WORK_SLICE_STEPS',1)
+    monkeypatch.setattr(asr_review_agent,'llm_json',lambda *_:pytest.fail('saved evidence should be applied without another model request'))
+    agent.retry(session,app)
+    saved=read_json(r.path)
+    assert saved['counts']=={'ocr':1,'review_screen_cues':3,'apply_screen_cue_review':2}
+    assert saved['selected']=='ocr_2' and not saved.get('inspection')
+    assert read_srt(Path(saved['sources']['ocr_2']['path']))[0].text=='안녕하세요'
+    assert source.read_bytes()==original
 
 
 def test_explicit_retry_preserves_video_counts_and_recovers_bad_frame_arguments(runtime,monkeypatch):
@@ -1392,3 +1667,154 @@ def test_approved_fragment_proof_survives_unrelated_local_edits_but_not_changed_
     changed=r.root/'changed-context.srt';write_srt([SubtitleCue(c.index,c.start,c.end,'相邻译文改变' if c.index==2 else c.text) for c in agent.read_srt(newer)],changed)
     r.state['translated']=str(changed)
     assert r.approved_coverage()==[]
+
+
+@pytest.mark.parametrize("route", ["ocr4", "anchor_ko", "anchor_en", "bad_anchor", "fallback",
+                                   "hybrid23", "hybrid_fallback"])
+def test_link_auto_routing_to_glossary(runtime, monkeypatch, route):
+    from scripts import asr_review_agent
+    from video_translate.hybrid23 import runner as hybrid_runner
+    from video_translate.agent import scene_sources
+    from video_translate.ocr4 import runner
+    from video_translate.agent import link_routing
+    r,session,app,calls=runtime
+    partial=route.startswith('hybrid')
+    r.state.update(controller_version=2,screen_source_policy_version=1,link_routing_version=1,
+                   scene_source_policy_version=scene_sources.VERSION)
+    r.save()
+    lang='en' if route=='anchor_en' else 'ko'
+    tracks=[dict(lang='ko-orig',kind='auto'),dict(lang='en',kind='auto')]
+    if route.startswith('anchor') or route=='bad_anchor':
+        tracks.append(dict(lang=lang,kind='manual'))
+    app.probe_video=lambda *a,**k:dict(normalized_url=session.payload['url'],title='fixture',duration=20,subtitles=tracks)
+    app.ocr_preview_frame=lambda payload:dict(time_seconds=payload['time_seconds'],width=100,height=100,
+        image_data_url='data:image/jpeg;base64,YWJj',
+        ocr_analysis={'accepted':[{'text':'안녕하세요','bbox':[10,70,90,80]}]})
+    monkeypatch.setattr(vision,'analyze',lambda *a,**k:{'has_burned_subtitles':True,
+        'subtitle_regions':[[.1,.65,.9,.85]],'summary_zh':'抽样画面有内嵌字幕','exclusion_proposals':[],
+        **({'screen_text_role':'mixed' if partial else 'dialogue'} if k.get('review_roles') else {})})
+    monkeypatch.setattr(link_routing,'compare_frames',lambda runtime,frames:
+        ['오늘 뭐 먹지' if partial and f['time']>3 else '안녕하세요' for f in frames])
+    original=r.root/'screen.srt'
+    write_srt([SubtitleCue(i+1,i*4,i*4+3,'안녕하세요') for i in range(5)],original)
+    def download(p):
+        assert p['kind']=='manual' and p['lang']==lang
+        calls.append('anchor')
+        ref=r.root/'anchor.srt'
+        write_srt([SubtitleCue(i+1,i*4,i*4+3,'hello' if lang=='en' else '안녕하세요') for i in range(5)],ref)
+        return SimpleNamespace(result={'subtitle_path':str(ref if route!='bad_anchor' else app.ROOT/'original.srt')})
+    app.download_subtitle_job=download
+    def hybrid(p):
+        assert p['agent_anchor_language']==lang
+        calls.append('hybrid')
+        return SimpleNamespace(result=dict(source_srt=str(original)))
+    app.hybrid_anchor_ocr_job=hybrid
+    def launch(p,app):
+        calls.append('ocr4')
+        if route=='fallback':
+            raise RuntimeError('worker failed')
+        return SimpleNamespace(result=dict(source_srt=str(original),dialogue_srt=str(original),
+            caption_srt='',play_srt=str(original),review_coverage={}))
+    monkeypatch.setattr(runner,'launch',launch)
+    def launch_hybrid(p,app):
+        calls.append('hybrid23')
+        assert p['input_video']==session.result['input_video']
+        if route=='hybrid_fallback':
+            raise RuntimeError('unavailable')
+        write_srt([SubtitleCue(1,0,2,'[웃음]'),SubtitleCue(2,2,4,'[박수]\n안녕하세요'),
+                   SubtitleCue(3,5,7,'오늘 뭐 먹지')],original)
+        return SimpleNamespace(result=dict(play_srt=str(original),trace='trace.json',review_coverage={}))
+    monkeypatch.setattr(hybrid_runner,'launch',launch_hybrid)
+    def prepare(item,source,*,defer_wait=False):
+        assert source==str(original) and defer_wait
+        glossary=r.root/'screen.glossary.yaml'
+        glossary.write_text("characters:\n- source: 이름\n  zh: ''\n  reviewed: false\n")
+        item.result['glossary_path']=str(glossary)
+    app._agent_generate_glossary_review=prepare
+    commands=iter([goal_call('probe'),goal_call('download'),
+        goal_call('sample_frames',{'times':[1,6,12,18]}),goal_call('analyze_frames'),goal_call('glossary')])
+    monkeypatch.setattr(asr_review_agent,'llm_json',lambda *a:next(commands))
+    if route in ('fallback','hybrid_fallback'):
+        def old_ocr(p):
+            calls.append('ocr3')
+            session.status='cancelled'
+            raise RuntimeError('stop fixture at fallback')
+        app.ocr_development_job=old_ocr
+        agent.run(session,app)
+        assert calls==['video_download','hybrid23' if partial else 'ocr4','ocr3']
+        if partial:
+            assert session.result['dialogue_check']['route']=='scene'
+        return
+    agent.run(session,app)
+    saved=read_json(r.path)
+    assert session.status=='waiting' and session.phase=='review_glossary', saved['events']
+    assert session.result['source_pipeline']==('ocr4' if route=='bad_anchor' else route)
+    assert calls==['video_download']+(['anchor','hybrid'] if route.startswith('anchor')
+        else ['anchor','ocr4'] if route=='bad_anchor' else [route])
+    assert 'translated_srt' not in session.result and not agent.glossary_approved(saved)
+    if partial:
+        assert saved['sources'][saved['selected']]['mixed_provenance']['screen_cue_ids']==[1]
+        assert 'translate' not in {t.name for t in agent.ready(saved)}
+        import hashlib
+        r.state=saved
+        snapshot=r.root/'approved.yaml'
+        snapshot.write_text('characters: []\n')
+        r.state['glossary_review']={'human_approved':True,'snapshot_path':str(snapshot),
+            'source_text_sha256':agent.source_text_digest(saved),'sha256':hashlib.sha256(snapshot.read_bytes()).hexdigest()}
+        assert 'translate' in {t.name for t in agent.ready(saved)}
+        def translate(payload):
+            assert payload['glossary']==str(snapshot) and payload['source_srt']==str(original)
+            assert '[内容]' in payload['extra_prompt']
+            out=Path(payload['out'])
+            write_srt([SubtitleCue(1,0,2,'笑声'),SubtitleCue(2,2,4,'[掌声]\\n大家好'),
+                       SubtitleCue(3,5,7,'今天吃什么？')],out)
+            return SimpleNamespace(result={'translated_srt':str(out)})
+        app.translate_subtitle_job=translate
+        saved['counts']['translate']=1
+        r.execute('translate',{})
+        assert [c.text for c in agent.read_srt(Path(saved['translated']))]==['[笑声]','[掌声]\n大家好','今天吃什么？']
+
+
+def test_dialogue_route_filters_background_and_requires_multiple_matches():
+    from video_translate.agent import link_routing
+    frames=[dict(time=i,after=['안녕하세요'],protected_texts=['안녕하세요'] if i==0 else []) for i in range(4)]
+    state=dict(trial=dict(frames=frames),screen_role_review=dict(screen_text_role='mixed'))
+    assert link_routing.classify(state,['안녕하세요']*4)['route']=='hybrid23'
+    assert link_routing.classify(state,['안녕하세요','','',''])['route']=='scene'
+    frames[2]['protected_texts']=['안녕하새요']
+    assert link_routing.classify(state,['안녕하세요','','안녕하세요','네 다음 소식입니다'])['route']=='ocr4'
+    state['screen_role_review']['screen_text_role']='dialogue'
+    assert link_routing.classify(state,['']*4)['route']=='v3'
+    assert link_routing.classify(state,['안녕하세요','','',''])['route']=='v3'
+
+
+def test_link_no_screen_requires_asr_and_old_states_do_not_opt_in(runtime):
+    from video_translate.agent import link_routing
+    r,session,app,_=runtime
+    r.state.update(controller_version=2,screen_source_policy_version=1)
+    r.execute('probe',{})
+    r.execute('download',{})
+    r.state['screen_observations']=[dict(has_burned_subtitles=False,
+        frames=[dict(time_seconds=t) for t in [1,6,12,18]])]
+    r.add_source(app.ROOT/'original.srt','captions',track_id='manual:ko')
+    assert not link_routing.enabled(r.state)
+    r.state.update(link_routing_version=1)
+    names={t.name for t in agent.ready(r.state)}
+    assert not names.intersection({'select_source','ocr','ocr4','anchor_ocr','check_dialogue'})
+    assert link_routing.call(r.state,names)['tool']=='asr'
+    r.state['language']='auto'
+    assert link_routing.call(r.state,{t.name for t in agent.ready(r.state)})['tool']=='detect_language'
+    r.state['execution_policy']={'reuse_existing_source':True}
+    assert not link_routing.enabled(r.state)
+
+
+def test_link_korean_anchor_preserves_dialogue_and_time(tmp_path):
+    from video_translate.agent.link_routing import korean_reference
+    from video_translate.subtitle.srt import read_srt
+    anchor=tmp_path/'manual.ko.srt'
+    write_srt([SubtitleCue(1,0,2,'오늘뭐해요?'),SubtitleCue(2,2,4,'근데 왜?')],anchor)
+    write_json_atomic(tmp_path/'hybrid.debug.json',[
+        dict(source_ocr='오늘 뭐 해요?',confidence=.96),dict(source_ocr='로고',confidence=.96)])
+    result=read_srt(korean_reference(anchor,tmp_path))
+    assert [(c.start,c.end,c.text) for c in result]==[(0,2,'오늘 뭐 해요?'),(2,4,'근데 왜?')]
+    assert read_srt(anchor)[0].text=='오늘뭐해요?'
