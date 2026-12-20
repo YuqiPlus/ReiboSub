@@ -20,6 +20,7 @@ import time
 import unicodedata
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from difflib import SequenceMatcher
 from email.parser import BytesParser
@@ -33,6 +34,8 @@ from urllib.parse import parse_qs, unquote, urlencode, urlparse
 import requests
 import yaml
 import yt_dlp
+
+from video_translate.ocr.resources import OCR_SESSION, ResourceQueue
 
 try:
     import fcntl
@@ -133,7 +136,7 @@ from video_translate.youtube.filenames import filesystem_safe_title, normalize_d
 from video_translate.youtube_url import normalize_youtube_url
 from video_translate.video_source import (
     normalize_video_url, explicit_video_url, video_platform, video_part, video_id,
-    video_task_key, video_title, platform_options, validate_video_info, bilibili_caption_tracks,
+    video_task_key, video_title, platform_options, validate_video_info, bilibili_caption_tracks, generated_caption,
 )
 from video_translate.translation_languages import target_language_code, target_language_name, default_translation_target
 
@@ -212,6 +215,8 @@ _MAX_VIDEO_OUTPUT_PIXELS = 33_177_600
 _OCR_PREVIEW_MODEL_KEY: tuple[str, str] | None = None
 _OCR_PREVIEW_MODEL: Any = None
 _OCR_ACTIVE_COMMANDS = 0
+_OCR_RESOURCE_QUEUE = ResourceQueue()
+_LOCAL_ASR_RESOURCE_QUEUE = ResourceQueue()
 
 
 def serve(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> None:
@@ -332,6 +337,9 @@ def probe_video(
 
     manual = _caption_entries(info.get("subtitles") or {}, kind="manual")
     auto = _caption_entries(info.get("automatic_captions") or {}, kind="auto")
+    # A mislabeled generated track in the manual bucket cannot be fetched
+    # with --auto-only; do not offer it as a reference or delivery source.
+    manual = [c for c in manual if c["kind"] == "manual"]
     if video_platform(normalized_url) == "bilibili":
         tracks = bilibili_caption_tracks(info)
         manual = [{k: v for k, v in item.items() if k != "storage"} for item in tracks if item["kind"] == "manual"]
@@ -842,7 +850,8 @@ def _caption_entries(raw: dict[str, Any], *, kind: str) -> list[dict[str, Any]]:
     for lang in sorted(raw):
         formats = raw.get(lang) or []
         exts = sorted({str(item.get("ext") or "") for item in formats if isinstance(item, dict) and item.get("ext")})
-        entries.append({"lang": lang, "kind": kind, "label": _caption_label(lang, kind), "formats": exts})
+        actual = "auto" if kind == "manual" and generated_caption(lang, formats) else kind
+        entries.append({"lang": lang, "kind": actual, "label": _caption_label(lang, actual), "formats": exts})
     return entries
 
 
@@ -3256,11 +3265,11 @@ def _wait_for_job(job: Job, timeout: float | None = None, *, session_id: str = "
     while True:
         if job.status == "done":
             if session_id:
-                _agent_update_result(session_id, {"current_job_status": job.status})
+                _agent_update_result(session_id, {"current_job_status": job.status,"resource_queue":None})
             return job.result
         if job.status in {"failed", "cancelled"}:
             if session_id:
-                _agent_update_result(session_id, {"current_job_status": job.status})
+                _agent_update_result(session_id, {"current_job_status": job.status,"resource_queue":None})
             raise RuntimeError(job.error or f"任务失败: {job.name}")
         if deadline and time.time() > deadline:
             raise TimeoutError(f"等待任务超时: {job.name}")
@@ -3270,6 +3279,7 @@ def _wait_for_job(job: Job, timeout: float | None = None, *, session_id: str = "
                 {
                     "current_job_status": job.status,
                     "current_job_logs": job.logs[-40:],
+                    "resource_queue": job.result.get('resource_queue'),
                 },
             )
         time.sleep(0.2)
@@ -9856,14 +9866,87 @@ def _run_command(
     *,
     env_overrides: dict[str, str] | None = None,
 ) -> None:
+    if (env_overrides or {}).get('REIBOSUB_LOCAL_ASR_JOB')=='1':
+        with _local_asr_resource_slot(job_id):
+            return _run_command_process(job_id,args,env_overrides=env_overrides)
     uses_ocr_gpu = _command_uses_ocr_gpu(args)
-    if uses_ocr_gpu:
+    if not uses_ocr_gpu:
+        return _run_command_process(job_id,args,env_overrides=env_overrides)
+    with _ocr_resource_slot(job_id=job_id):
         _begin_ocr_gpu_command()
-    try:
-        _run_command_process(job_id, args, env_overrides=env_overrides)
-    finally:
-        if uses_ocr_gpu:
+        try:
+            _run_command_process(job_id, args, env_overrides=env_overrides)
+        finally:
             _end_ocr_gpu_command()
+
+
+@contextmanager
+def _local_asr_resource_slot(job_id):
+    def cancelled():
+        job=get_job(job_id)
+        return not job or job.status in {'cancel_requested','cancelled'}
+    def update(value):
+        with _LOCK:
+            job=_JOBS.get(job_id)
+            if job:
+                job.result['resource_queue']=value
+    def waiting(position):
+        update({'resource':'local_asr','state':'waiting','position':position,
+                'message':'本地语音识别资源在使用中，轮到后自动继续。'})
+        _append_log(job_id,f'local_asr_queue: waiting position={position}; not a failure')
+    try:
+        with _LOCAL_ASR_RESOURCE_QUEUE.slot(cancelled=cancelled,on_wait=waiting):
+            update(None)
+            yield
+    finally:
+        update(None)
+
+
+@contextmanager
+def _ocr_resource_slot(*,job_id=''):
+    session_id=OCR_SESSION.get()
+    def cancelled():
+        if job_id:
+            job=get_job(job_id)
+            if job and job.status in {'cancel_requested','cancelled'}:return True
+        if session_id:
+            session=get_agent_session(session_id)
+            if not session or session.status=='cancelled':return True
+        return False
+    def update(value):
+        if job_id:
+            with _LOCK:
+                job=_JOBS.get(job_id)
+                if job:job.result['resource_queue']=value
+        if session_id:_agent_update_result(session_id,{'resource_queue':value})
+    def waiting(position):
+        value={'resource':'ocr_gpu','state':'waiting','position':position,
+               'message':'正在等待OCR资源，轮到后自动继续；排队不算失败。'}
+        update(value)
+        if job_id:_append_log(job_id,f'ocr_queue: waiting position={position}; not a failure')
+        elif session_id:_agent_log(session_id,f'ocr_queue: 等待OCR资源，队列位置{position}；不消耗失败重试。')
+    try:
+        with _OCR_RESOURCE_QUEUE.slot(cancelled=cancelled,on_wait=waiting):
+            update(None)
+            yield
+    finally:
+        update(None)
+
+
+def _agent_ocr_preview_frame(session_id,payload):
+    token=OCR_SESSION.set(session_id)
+    try:return ocr_preview_frame(payload)
+    finally:OCR_SESSION.reset(token)
+
+
+def _agent_ocr_saved_frame(session_id,frame,params):
+    token=OCR_SESSION.set(session_id)
+    try:
+        image=_load_cv2_for_preview().imread(frame['path'])
+        if image is None:raise ValueError('已保存的抽样帧无法读取，请换位置取得新画面')
+        return {**frame,'ocr_analysis':_ocr_preview_analysis(image,{**params,'analyze_ocr':True},
+            time_seconds=frame['time_seconds'],frame_index=0)}
+    finally:OCR_SESSION.reset(token)
 
 
 def _run_command_process(
@@ -9924,6 +10007,8 @@ def _run_command_process(
 
 
 def _command_uses_ocr_gpu(args: list[str]) -> bool:
+    if "video_translate.ocr4.scan" in args:
+        return True
     return any(
         marker in str(arg)
         for arg in args
@@ -10259,20 +10344,19 @@ def _ocr_preview_analysis(
         shape_mode=shape_mode,
     )
     rejected: list[dict[str, Any]] = []
-    with _OCR_PREVIEW_LOCK:
-        if _OCR_ACTIVE_COMMANDS:
-            raise RuntimeError("完整 OCR 任务正在使用 GPU，请等待任务结束后再分析预览帧。")
-        ocr = _ocr_preview_model(ocr_language, config.device)
-        accepted = list(
-            _ocr_frame(
-                ocr,
-                frame,
-                time_seconds,
-                frame_index,
-                config,
-                rejected_boxes=rejected,
+    with _ocr_resource_slot():
+        with _OCR_PREVIEW_LOCK:
+            ocr = _ocr_preview_model(ocr_language, config.device)
+            accepted = list(
+                _ocr_frame(
+                    ocr,
+                    frame,
+                    time_seconds,
+                    frame_index,
+                    config,
+                    rejected_boxes=rejected,
+                )
             )
-        )
     return {
         "extraction_mode": extraction_mode,
         "shape_mode": shape_mode,

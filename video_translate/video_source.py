@@ -168,6 +168,24 @@ def caption_language(language: str) -> str:
     return value[3:] if value.startswith("ai-") else value
 
 
+def generated_caption(lang: str, formats: list) -> bool:
+    """Some extractors mix automatic tracks into the manual subtitle collection."""
+    if lang.lower().startswith("ai-") or lang.lower().endswith("-orig"):
+        return True
+    for fmt in formats:
+        if not isinstance(fmt, dict):
+            continue
+        if any(fmt.get(key) for key in ("is_auto_generated", "is_translated", "automatic")):
+            return True
+        label = str(fmt.get("name") or "")
+        if re.search(r"auto[- ]?(?:generated|translated)|自动(?:生成|翻译)|AI\s*(?:字幕|翻译)|자동 생성", label, re.I):
+            return True
+        query = parse_qs(urlparse(str(fmt.get("url") or "")).query)
+        if "asr" in query.get("kind", ()) or "tlang" in query:
+            return True
+    return False
+
+
 def bilibili_caption_tracks(info: dict) -> list[dict]:
     tracks = []
     for kind, key in (("manual", "subtitles"), ("auto", "automatic_captions")):
@@ -176,7 +194,7 @@ def bilibili_caption_tracks(info: dict) -> list[dict]:
             formats = [f for f in formats if isinstance(f, dict) and f.get("ext") in {"srt", "vtt", "ass", "bcc", "json"}]
             if lang.lower() in {"danmaku", "live_chat"} or not formats:
                 continue
-            auto = kind == "auto" or lang.lower().startswith("ai-")
+            auto = kind == "auto" or generated_caption(lang, formats)
             tracks.append({"lang": lang, "kind": "auto" if auto else "manual",
                            "label": f"{caption_language(lang)} · {'自动字幕' if auto else '人工字幕'}",
                            "formats": sorted({f["ext"] for f in formats}),

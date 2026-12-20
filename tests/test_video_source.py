@@ -227,3 +227,16 @@ def test_simultaneous_subtitle_download_cannot_take_other_parts_file(monkeypatch
     monkeypatch.setattr(web_agent, '_run_command', run)
     result = web_agent.download_subtitle_job({'url': BILI + '?p=2', 'title': title, 'lang': 'ko'}).result
     assert Path(result['subtitle_path']).read_text() == 'part 2'
+
+
+@pytest.mark.parametrize('meta', [
+    {'url': 'https://example.org/caption?kind=asr'},
+    {'url': 'https://example.org/caption?tlang=ko'},
+    {'name': 'English (auto-generated)'},
+    {'is_translated': True},
+    {'name': 'AI字幕'},
+])
+def test_machine_caption_hints_disqualify_manual_anchor(meta):
+    track={'ko':[{'ext':'srt', **meta}]}
+    assert web_agent._caption_entries(track, kind='manual')[0]['kind']=='auto'
+    assert source.bilibili_caption_tracks({'subtitles':track})[0]['kind']=='auto'
