@@ -84,6 +84,9 @@ const OCR_WORKBENCH_QUESTION_KINDS = new Set([
 const RUNNING_OPERATION_PRESENTATIONS = freezeEntries({
   created: { title: 'Agent 正在启动', message: '正在准备任务环境。' },
   autonomous_download: { title: '正在保存工程视频', message: '视频保存后继续处理；已有字幕会保留，不会因此重新翻译。', download: true },
+  autonomous_asr: { title: '本地识别对白', message: '正在从原声提取对白和时间轴。' },
+  autonomous_hybrid23: { title: 'Hybrid 2.3 · 提取对白和画面字幕', message: '画面和口语不完全对应，正分别追踪两条时间轴，再合并去重和核查噪声。' },
+  autonomous_screen_supplement: { title: '单独核查画面配字', message: '对白已保留；只补原帧能确认的配字。' },
   probe: { title: '正在检测素材', message: '正在读取视频信息和可用字幕。' },
   download_video_for_project: { title: '正在下载工程视频', message: '路线已确定，视频保存后会继续当前处理。', download: true },
   download_video_for_audio_probe: { title: '正在下载视频', message: '下载完成后将继续检测音源语言。', download: true },
@@ -201,6 +204,13 @@ function downloadOperationMessage(session, fallback) {
  */
 export function agentOperationPresentation(session) {
   if (normalizeKey(session?.status).toLowerCase() !== 'running') return null
+  const queue = session?.result?.resource_queue
+  if (queue?.state === 'waiting') return {
+    title: queue.resource === 'local_asr' ? '正在排队等待本地语音识别' : '正在排队等待 GPU',
+    message: queue.resource === 'local_asr' ? '本地语音模型正在处理其他任务，轮到后自动继续；不会计为失败。'
+      : 'OCR 资源正被其他任务使用，轮到后自动继续；不会计为失败，也不会改走其他识别路线。',
+    detail: Number.isInteger(queue.position) && queue.position > 0 ? `当前队列位置：${queue.position}` : '',
+  }
   const phase = normalizeKey(session?.phase)
   const presentation = RUNNING_OPERATION_PRESENTATIONS[phase]
   if (!presentation) {

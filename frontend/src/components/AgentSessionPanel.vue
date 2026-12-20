@@ -19,7 +19,7 @@
           </div>
           <div class="toolbar agent-current-actions">
             <button class="secondary mini" type="button" @click="$emit('new-task')"><AppIcon name="compose" :size="15" />新建任务</button>
-            <button v-if="session?.retryable" class="secondary mini" type="button" @click="$emit('retry-agent')">重试当前阶段</button>
+            <button v-if="session?.retryable && !archived && !workCheckpoint" class="secondary mini" type="button" @click="$emit('retry-agent')">重试当前阶段</button>
             <button v-if="session?.cancellable" class="danger secondary mini" type="button" @click="$emit('cancel-agent')">中断</button>
           </div>
         </div>
@@ -47,7 +47,13 @@
         </div>
       </div>
 
-      <div v-if="session?.question?.kind" class="agent-question">
+      <section v-if="workCheckpoint" class="agent-question" aria-label="继续已保存的任务">
+        <div class="question-pulse">已暂停</div>
+        <h3>进度已保存，随时可以继续</h3>
+        <p>这次到了处理步数上限。继续会用上已有的字幕和核查结果，不用从头重跑。</p>
+        <div class="toolbar"><button type="button" :disabled="retrying" @click="emit('retry-agent')">{{ retrying ? '正在恢复…' : '继续处理' }}</button></div>
+      </section>
+      <div v-else-if="!archived && session?.question?.kind" class="agent-question">
         <div class="question-pulse">{{ session.question.kind === 'autonomous_review_result' ? '复核结论' : '待你处理' }}</div>
         <h3>{{ ['autonomous_review_result','autonomous_issue_review'].includes(session.question.kind) ? '处理字幕未确认项' : session.question.title || '需要确认' }}</h3>
         <p v-if="!['autonomous_review_result','autonomous_issue_review'].includes(session.question.kind)">{{ session.question.message }}</p>
@@ -318,7 +324,7 @@
         <summary>补充要求与能力说明 <span v-if="extraHint.trim()" class="composer-hint-set">已填写</span></summary>
         <label>补充要求<input :value="extraHint" placeholder="例如：对白和画面配字都保留，不要节目水印" @input="$emit('update:extraHint', $event.target.value)" /></label>
         <p>无需选择测试区间；按整片处理。首版视频下载与重识别工具限1小时以内，较长素材可先尝试已有外挂字幕。</p>
-        <p>B 站默认中文→英语，YouTube 保持原默认；上方可手动修改。Agent 按目标语言检查现成字幕，按需使用 OCR 或 ASR。翻译前仍由你确认术语；视觉分析需要支持图片的模型。</p>
+        <p>B 站默认中文→英语，YouTube 保持原默认；上方可手动修改。先检查现成目标字幕。韩语内嵌对白优先参考韩英人工轴；没有可用参考轴时，画面与对白基本对应走 OCR 4.0，不完全对应走 Hybrid 2.3。无内嵌对白时用本地语音识别。翻译前仍由你确认术语；视觉分析需要支持图片的模型。</p>
       </details>
       <details v-else class="agent-advanced-settings">
         <summary>高级设置：语言、内嵌字幕、任务提示与 OCR 裁框</summary>
@@ -444,6 +450,7 @@ import { computed, ref, watch } from 'vue'
 import AppIcon from './AppIcon.vue'
 import AgentQuestionMedia from './AgentQuestionMedia.vue'
 import AgentIssueReview from './AgentIssueReview.vue'
+import { isAgentWorkCheckpoint, isArchivedTask } from '../taskLifecycle.js'
 import { targetLanguages, targetSubtitleLabel, sessionTargetLanguage } from '../translationLanguages.js'
 import { currentLocalReview, autonomousDraftMessage, publicAgentDecision, friendlyAgentText, evidenceRefLabel, subtitleSourceLabel } from '../autonomousPresentation.js'
 import OcrCropControls from './OcrCropControls.vue'
@@ -458,6 +465,7 @@ import {
 } from '../agentFlowPresentation.js'
 
 const props = defineProps({
+  retrying: { type: Boolean, default: false },
   agentMode: { type: String, default: 'workflow' },
   url: { type: String, default: '' },
   embeddedSubtitleHint: { type: String, default: 'unknown' },
@@ -561,7 +569,9 @@ const currentSessionOcrScope = computed(() => (
 ))
 
 const statusLabel = computed(() => {
+  if (archived.value) return '已归档'
   if (!props.session) return ''
+  if (workCheckpoint.value) return '已暂停 · 可继续'
   if (manuallyCompleted.value) return '已结束 · 人工已处理'
   if (concludedWithIssues.value) return '已结束 · 有未确认项'
   if (['autonomous_review_result','autonomous_issue_review'].includes(props.session.question?.kind)) return '待人工处理字幕疑点'
@@ -574,15 +584,23 @@ const statusLabel = computed(() => {
 })
 
 const phaseLabel = computed(() => {
+  if (archived.value) return '暂不处理 · 记录已保留'
+  if (workCheckpoint.value) return '进度已保存'
   const phase = props.session?.phase || ''
   if (phase.startsWith('autonomous_')) return autonomousToolLabels[phase.slice(11)] || '自主检查与工具执行'
   return sessionPhaseLabel(phase)
 })
 const autonomousToolLabels = { decide: '判断下一步', planner: '检查下一步决策', probe: '检查链接', download: '下载视频', captions: '取得外挂字幕', sample_frames: '抽帧观察',
-  refine_screen_ocr: '核查画面文字候选', finalize_screen_ocr: '整理内嵌字幕',
-  analyze_frames: '分析画面', ocr_trial: '试跑OCR与遮罩', ocr: '提取画面字幕', asr: '听取音频', detect_language: '判断音源语言',
-  select_source: '选择原文', inspect: '检查原文', review_audio: '局部重听', patch: '修正原文', translate: '翻译字幕',
   review_screen_roles: '区分画面配字与对白', assemble_mixed_source: '合并画面配字与原声字幕', scoped_recovery: '复用结果恢复处理',
+  review_screen_cues: '看原帧核查 OCR 疑点', apply_screen_cue_review: '另存清理后的原文',
+  replay_segment_evidence: '复用分段证据并组装新原文',
+  review_scene_source: '核查区间里的画面和对白', assemble_scene_source: '按场景组装原文',
+  refine_screen_ocr: '核查画面文字候选', finalize_screen_ocr: '整理内嵌字幕', screen_supplement: '核查独立画面配字',
+  voice_timeline_recovered: '复用对白并校正时间接缝', scene_evidence_recovery: '复用已有画面和音频证据',
+  analyze_frames: '分析画面', ocr_trial: '试跑OCR与遮罩', ocr: '提取画面字幕', asr: '听取音频', detect_language: '判断音源语言',
+  check_dialogue: '核对画面与语音', anchor_ocr: '按人工字幕轴识别画面', ocr4: 'OCR 4.0 双轨提取',
+  hybrid23: 'Hybrid 2.3 · 分轨融合与视觉去噪',
+  select_source: '选择原文', inspect: '检查原文', review_audio: '局部重听', patch: '修正原文', translate: '翻译字幕',
   verify: '检查译文', align: '校准时间', question: '需要一点线索', review_result: '局部复核已结束', issue_review: '人工处理未确认项', finish: '交付字幕',
   inspect_target: '检查现成目标字幕', deliver_target: '直接交付现成目标字幕', ask_target: '确认现成字幕疑点', read_subtitles: '查看字幕上下文', review_target: '对照原文抽查现成目标字幕', transcribe_clip: '局部音频取证', target_review: '确认现成字幕覆盖', target_caption_choice: '选择现成字幕处理方式',
   internal_recovery: '恢复验收状态', format_recovery: '恢复已确认的格式清理', review_scope: '暂停于局部复核边界', internal_error: '内部错误（字幕已保留）', verification_review: '已有具体疑点，未改稿',
@@ -592,7 +610,9 @@ const autonomousToolLabels = { decide: '判断下一步', planner: '检查下一
 const primaryActions = ['use_recommended', 'start_hybrid_anchor_ocr', 'use_cached_ocr', 'download_video_for_preview', 'run_ocr', 'run_asr', 'run_asr_with_ocr', 'probe_audio_language']
 const isGlossaryQuestion = computed(() => props.session?.phase === 'review_glossary' || props.session?.question?.kind === 'review_glossary')
 const questionOptions = computed(() => presentAgentQuestionOptions(props.session))
-const operationStatus = computed(() => agentOperationPresentation(props.session))
+const archived = computed(() => isArchivedTask(props.session))
+const workCheckpoint = computed(() => isAgentWorkCheckpoint(props.session))
+const operationStatus = computed(() => archived.value ? null : agentOperationPresentation(props.session))
 const showOcrWorkbench = computed(() => shouldShowAgentOcrWorkbench(props.session, props.inputVideo))
 
 function sessionStatusLabel(status) {

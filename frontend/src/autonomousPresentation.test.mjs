@@ -3,10 +3,23 @@ import assert from 'node:assert/strict'
 import { currentLocalReview, autonomousDraftMessage, publicAgentDecision, friendlyAgentText, evidenceRefLabel, subtitleSourceLabel } from './autonomousPresentation.js'
 
 test('source label distinguishes screen extraction from audio and external captions', () => {
+  for (const [source_pipeline, pattern] of [['ocr4', /OCR 4\.0/], ['anchor_ko', /韩语人工/], ['anchor_en', /英语人工/]]) {
+    assert.match(subtitleSourceLabel({ source_kind: 'ocr', source_pipeline }), pattern)
+  }
+  assert.match(friendlyAgentText('check_dialogue anchor_ocr ocr4'), /画面与语音.*人工字幕轴.*OCR 4\.0/)
+  assert.match(friendlyAgentText('hybrid23'), /Hybrid 2\.3/)
+  assert.match(subtitleSourceLabel({ source_kind: 'ocr', source_pipeline: 'hybrid23' }), /Hybrid 2\.3/)
+  assert.match(subtitleSourceLabel({ screen_source_assessment: { enabled: true, status: 'present' },
+    dialogue_check: { route: 'hybrid23' } }), /不完全对应.*Hybrid 2\.3/)
   assert.match(subtitleSourceLabel({ source_kind: 'ocr' }), /画面内嵌字幕/)
   assert.match(subtitleSourceLabel({ source_kind: 'asr' }), /语音识别/)
   assert.match(subtitleSourceLabel({ source_kind: 'captions' }), /外挂字幕/)
-  assert.match(subtitleSourceLabel({ screen_source_assessment: { enabled: true, status: 'present' } }), /优先提取画面文字/)
+  assert.match(subtitleSourceLabel({ screen_source_assessment: { enabled: true, status: 'present' } }), /对白字幕和独立配字需区分/)
+  assert.match(subtitleSourceLabel({ screen_source_assessment: { enabled: true, status: 'present', screen_text_role: 'dialogue' } }), /内嵌对白.*优先用 OCR/)
+  const voiceFirst = { enabled: true, status: 'present', screen_text_role: 'supplementary_only', primary_source_required: 'voice_with_screen_supplement' }
+  assert.match(subtitleSourceLabel({ screen_source_assessment: voiceFirst }), /对白用本地语音识别/)
+  assert.match(subtitleSourceLabel({ screen_source_assessment: voiceFirst, source_kind: 'asr' }), /未核实的配字未写入/)
+  assert.match(subtitleSourceLabel({ screen_source_assessment: voiceFirst, source_kind: 'mixed' }), /已核实的画面配字/)
   assert.equal(subtitleSourceLabel({ screen_source_assessment: { enabled: true, status: 'unknown' } }), '')
   assert.match(subtitleSourceLabel({ delivery_mode: 'existing_target_subtitle', source_kind: 'ocr' }), /现成中文字幕/)
 })

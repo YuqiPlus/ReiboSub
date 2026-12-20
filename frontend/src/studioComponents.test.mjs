@@ -12,6 +12,17 @@ before(async () => {
 })
 after(async () => { await server?.close() })
 
+test('hybrid extraction shows the route and can resume at a saved checkpoint', async () => {
+  const session = { id: 'hybrid', status: 'running', phase: 'autonomous_hybrid23',
+    payload: { agent_mode: 'autonomous' }, result: { screen_source_assessment: { enabled: true, status: 'present' },
+      dialogue_check: { route: 'hybrid23' } } }
+  const running = await render('AgentSessionPanel', { session })
+  assert.match(running, /画面与对白不完全对应，使用 Hybrid 2\.3 分轨提取/)
+  const paused = await render('AgentSessionPanel', { session: { ...session, status: 'waiting', phase: 'autonomous_checkpoint' } })
+  assert.match(paused, />继续处理<\/button>/)
+  assert.doesNotMatch(paused, /提交线索并继续/)
+})
+
 async function render(name, props) {
   const { default: component } = await server.ssrLoadModule(`/src/components/${name}.vue`)
   return renderToString(createSSRApp({ render: () => h(component, props) }))
