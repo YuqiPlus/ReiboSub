@@ -22,16 +22,28 @@ export function projectMedia(project) {
   return audio ? { kind: 'audio', path: audio } : null
 }
 
+// Older deliveries keep the formatted copy separate from the editable SRT.
+export function preferredPlaybackSubtitle(project) {
+  const rank = { playback_srt: 0, translated: 1, playback_ass: 2 }
+  const timestamp = file => Number(file.delivered_at || file.modified_at) || 0
+  const candidates = (project?.subtitles || []).filter(file =>
+    file.path && Object.hasOwn(rank, file.role) && !file.path.toLowerCase().endsWith('.bcc') &&
+    !file.experimental && !file.is_archived && file.review_passed !== false && !file.path.includes('.draft.'))
+  return candidates.sort((a, b) => timestamp(b) - timestamp(a) || rank[a.role] - rank[b.role])[0] || null
+}
+
 export function preferredProjectSubtitle(project) {
-  const files = (project?.subtitles || []).filter(file => file.path)
+  const files = (project?.subtitles || []).filter(file => file.path && !file.role?.startsWith('playback_'))
   // Prefer an explicitly labelled translation; never infer a language from the
   // project title. Recent files win only within the same role.
   const rank = file => file.role === 'translated' ? 0 : file.role === 'source' ? 1 : 2
   const downloadOnly = file => Number(String(file.path).toLowerCase().endsWith('.bcc'))
-  return [...files].sort((a, b) => rank(a) - rank(b) || Number(!!a.is_archived) - Number(!!b.is_archived) || downloadOnly(a) - downloadOnly(b) || (Number(b.delivered_at || b.modified_at) || 0) - (Number(a.delivered_at || a.modified_at) || 0))[0] || null
+  return [...files].sort((a, b) => Number(!!a.experimental) - Number(!!b.experimental) || rank(a) - rank(b) || Number(!!a.is_archived) - Number(!!b.is_archived) || downloadOnly(a) - downloadOnly(b) || (Number(b.delivered_at || b.modified_at) || 0) - (Number(a.delivered_at || a.modified_at) || 0))[0] || null
 }
 
 export function assetRoleLabel(item) {
+  if (item.role === 'playback_srt') return '稳定排版 SRT'
+  if (item.role === 'playback_ass') return '固定轨道 ASS'
   const language = { zh: '中文', en: '英文', ja: '日文', ko: '韩文' }[item.language] || ''
   if (item.role === 'translated') return `${language}译文`
   if (item.role === 'source') return `${language}原文字幕`

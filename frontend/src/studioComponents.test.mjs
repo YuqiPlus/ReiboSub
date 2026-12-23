@@ -23,10 +23,64 @@ test('hybrid extraction shows the route and can resume at a saved checkpoint', a
   assert.doesNotMatch(paused, /提交线索并继续/)
 })
 
+test('Hybrid displays actual nested stage, keeps old decisions inside history and separates offline notices', async () => {
+  const session = { id: 'hybrid', status: 'running', phase: 'autonomous_hybrid23',
+    payload: { agent_mode: 'autonomous' }, result: {
+      autonomous_controller_version: 2, autonomous_decision: { tool: 'analyze_frames', summary: '尚未分析画面' },
+      current_job_logs: ['Hybrid 2.3 · 8/9 ASR', 'ASR 3.10 · 8/9 test', 'ASR 3.10 · 9/turn_asr wh'],
+    } }
+  const html = await render('AgentSessionPanel', { session, connectionNotice: '正在自动重连' })
+  assert.match(html, /阶段 8\/9 · 独立识别对白/)
+  assert.match(html, /ASR 3\.10 · 阶段 8\/9 · 抢话复核/)
+  assert.match(html, /正在自动重连/)
+  assert.doesNotMatch(html, /agent-current-summary|role="alert"/)
+  assert.ok(html.indexOf('尚未分析画面') > html.indexOf('处理过程'))
+})
+
 async function render(name, props) {
   const { default: component } = await server.ssrLoadModule(`/src/components/${name}.vue`)
   return renderToString(createSSRApp({ render: () => h(component, props) }))
 }
+
+test('segmented replay is available only for registered original tasks', async () => {
+  const task = { id: 'registered', title: '可复用的证据', workflow_status: 'completed', current_stage: 'done' }
+  const withReplay = await render('TaskHistoryPanel', { tasks: [{ ...task, segment_rerun_available: true }] })
+  assert.match(withReplay, /分段重跑（实验）/)
+  const normal = await render('TaskHistoryPanel', { tasks: [task] })
+  assert.doesNotMatch(normal, /分段重跑（实验）/)
+})
+
+test('completed task details expose the same opt-in segmented replay action', async () => {
+  const session = { id: 'registered', status: 'done', phase: 'done', result: { task_id: 'original' } }
+  const eligible = await render('AgentSessionPanel', { session, segmentReplayAvailable: true })
+  assert.match(eligible, /segment-replay-action[^>]*>.*?分段重跑（实验）/)
+  const unregistered = await render('AgentSessionPanel', { session })
+  assert.doesNotMatch(unregistered, /分段重跑（实验）/)
+  const running = await render('AgentSessionPanel', { session: { ...session, status: 'running' }, segmentReplayAvailable: true })
+  assert.doesNotMatch(running, /分段重跑（实验）/)
+})
+
+test('both older slice failures and new checkpoints offer a clear resume action, not another review', async () => {
+  for (const [status, phase, result] of [
+    ['waiting', 'autonomous_checkpoint', {}],
+    ['failed', 'autonomous_review_screen_cues', { autonomous_internal_error: { code: 'tool_budget_exhausted' } }],
+  ]) {
+    const html = await render('AgentSessionPanel', { session: { id: 'paused', status, phase, result, retryable: status === 'failed' } })
+    assert.match(html, /已暂停 · 可继续/)
+    assert.match(html, />继续处理<\/button>/)
+    assert.doesNotMatch(html, /重试当前阶段|审核前失败|待你处理/)
+  }
+  const history = await render('TaskHistoryPanel', { tasks: [{ id: 'paused', workflow_status: 'active', current_stage: 'autonomous_checkpoint' }] })
+  assert.match(history, /已暂停 · 可继续/)
+  assert.match(history, /继续任务/)
+})
+
+test('a newer segmented experiment does not become the preferred library subtitle', async () => {
+  const { preferredProjectSubtitle } = await server.ssrLoadModule('/src/studioTools.js')
+  const original = { path: '/old.srt', role: 'translated', delivered_at: 1 }
+  const experiment = { path: '/new.srt', role: 'translated', delivered_at: 2, experimental: true }
+  assert.equal(preferredProjectSubtitle({ subtitles: [experiment, original] }).path, original.path)
+})
 
 test('concluded reply review shows reasons and saved clues, never another reply form or a passing delivery', async () => {
   const html = await render('AgentSessionPanel', { session: { id: 'reviewed', status: 'waiting', phase: 'autonomous_review_result',
@@ -44,9 +98,8 @@ test('ended tasks with issues are terminal in the cockpit and history without cl
   for(const text of ['已结束 · 有未确认项','任务已结束 · 1 条未确认','未通过验收','下载字幕草稿']) assert(html.includes(text),text)
   assert.doesNotMatch(html,/提交线索并继续|待你处理|等待确认|中文字幕已生成/)
   const history=await render('TaskHistoryPanel',{tasks:[{id:'ended',title:'有未决项的任务',workflow_status:'completed',current_stage:'done',
-    payload:{agent_mode:'autonomous'},completion_status:'completed_with_issues',review_passed:false,quality_warning:result.quality_warning}]})
+    completion_status:'completed_with_issues',review_passed:false,quality_warning:result.quality_warning}]})
   assert.match(history,/已结束 · 有未确认项/)
-  assert.match(history,/>处理字幕<\/button>/)
   assert.doesNotMatch(history,/继续任务|全部完成/)
 })
 
@@ -142,6 +195,14 @@ test('quiet header retains an accessible sidebar toggle without global counters'
   assert.doesNotMatch(html, /topbar-metrics|metric-chip/)
 })
 
+test('console header displays the selected task title and short id', async () => {
+  const html = await render('HeaderBar', { title: '术语审核', taskTitle: '[Beside BESTie] 第6集', taskId: '8fe30a5e1697' })
+  assert.match(html, /<h1[^>]*>\[Beside BESTie\] 第6集<\/h1>/)
+  assert.match(html, /任务 8fe30a5e/)
+  assert.match(html, /术语审核/)
+  assert.match(html, /title="\[Beside BESTie\] 第6集"/)
+})
+
 test('new task is a real link composer with optional settings, not a fake chat', async () => {
   const html = await render('AgentSessionPanel', { agentMode: 'autonomous', url: '', status: '请输入链接', statusClass: 'bad' })
   assert.match(html, /把视频交给我/)
@@ -171,6 +232,27 @@ test('classic workflow controls remain available', async () => {
   assert.match(html, /OCR 3.0（稳定）/)
   assert.match(html, /复刻画面/)
   assert.match(html, /高级设置/)
+})
+
+test('Agent and history prefer one formatted SRT, keep optional ASS and never promote a draft', async () => {
+  const result = { translated_srt: '/plain.srt', playback_srt: '/stable.srt', playback_ass: '/fixed.ass' }
+  const session = { id: 'fixed', status: 'done', phase: 'done', payload: { agent_mode: 'autonomous' }, result }
+  const html = await render('AgentSessionPanel', { session })
+  assert.match(html, /delivery-primary[^>]*stable\.srt/)
+  assert.match(html, /delivery-secondary[^>]*fixed\.ass/)
+  assert.doesNotMatch(html, /普通 SRT/)
+  const standard = await render('AgentSessionPanel', { session: { ...session, result: {
+    translated_srt: '/internal.srt', translated_sidecar: '/video.zh.srt', playback_ass: '/fixed.ass',
+  } } })
+  assert.match(standard, /delivery-primary[^>]*video\.zh\.srt/)
+  assert.match(standard, /delivery-secondary[^>]*fixed\.ass/)
+  const history = await render('TaskHistoryPanel', { tasks: [{ id: 'fixed', title: '演示', workflow_status: 'completed',
+    current_stage: 'done', stage_items: [{ id: 'translate', status: 'done', ...result }] }] })
+  assert.match(history, /history-primary-actions.*?下载稳定排版 SRT/s)
+  const draft = await render('AgentSessionPanel', { session: { ...session, result: { ...result, completion_status: 'completed_with_issues' } } })
+  assert.match(draft, /delivery-primary[^>]*plain\.srt/)
+  const legacy = await render('AgentSessionPanel', { session: { ...session, result: { ...result, playback_ass: '' } } })
+  assert.match(legacy, /delivery-primary[^>]*stable\.srt/)
 })
 
 test('completed agent puts downloads before closed process and review disclosures', async () => {
@@ -205,6 +287,32 @@ test('running task keeps its immediate decision visible above the closed history
   assert.doesNotMatch(html, /中文字幕已生成/)
 })
 
+test('composer keeps creation receipts separate from the next link and exposes explicit navigation', async () => {
+  const html = await render('AgentSessionPanel', {
+    url: 'https://youtu.be/next', starting: false,
+    submissions: [
+      { id: 1, url: 'https://youtu.be/a', status: 'submitting' },
+      { id: 2, url: 'https://youtu.be/b', status: 'accepted', sessionId: 'b' },
+      { id: 3, url: 'https://youtu.be/c', status: 'failed', error: '请检查任务列表' },
+    ], sessions: [{ id: 'b', result: { title: '后台任务 B' } }],
+  })
+  for (const text of ['可继续添加其他链接', '已交给后台处理', '后台任务 B', '查看任务', '重新填入链接', '请检查任务列表']) assert(html.includes(text), text)
+  assert.match(html, /type="submit" aria-label="开始制作字幕"/)
+  assert.doesNotMatch(html, /type="submit" disabled/)
+})
+
+test('archived console retains records but hides review questions and retry prompts', async () => {
+  const html = await render('AgentSessionPanel', { session: {
+    id: 'archived', status: 'archived', phase: 'autonomous_ask_user', retryable: true,
+    payload: { agent_mode: 'autonomous' },
+    result: { task_id: 'one', task_archived: true, autonomous_actions: [{ tool: 'ask_user', status: 'rejected_or_failed' }] },
+    question: { kind: 'review_glossary', title: '旧审核要求', message: '不应显示' },
+  } })
+  for (const text of ['已归档', '恢复任务', '处理过程', '不再提示审核']) assert(html.includes(text), text)
+  assert.doesNotMatch(html, /旧审核要求|待你处理|重试当前阶段|已发现内嵌字幕，优先提取画面文字/)
+  const failed = await render('AgentSessionPanel', { session: { id: 'failed', status: 'failed', result: { task_id: 'one' }, payload: {} } })
+  assert.match(failed, />归档<\/button>/)
+})
 
 test('completed delivery makes server saving explicit and exposes the optional BCC', async () => {
   const html = await render('AgentSessionPanel', { session: { id: 'done', status: 'done', payload: { agent_mode: 'autonomous' },
@@ -243,11 +351,22 @@ test('glossary keeps evidence playback and explicit approval while folding file 
   assert.match(html, /还有 1 条待确认/)
 })
 
-test('editor expands only one cue and keeps batch controls folded', async () => {
+test('subtitle workstation shows a fixed editor and a row for each cue', async () => {
   const cues = [1, 2, 3].map(index => ({ uid: `cue-${index}`, text: `字幕 ${index}`, start_time: '00:00:01,000', end_time: '00:00:02,000' }))
   const html = await render('SubtitleEditorPanel', { cues, subtitlePath: '/sample/zh.srt', saveReady: true, canUndo: true })
   assert.equal((html.match(/data-subtitle-textarea=/g) || []).length, 1)
-  assert.equal((html.match(/class="cue-summary"/g) || []).length, 3)
+  assert.equal((html.match(/data-subtitle-cue=/g) || []).length, 3)
+  assert.match(html, /<table role="grid"/)
+  assert.match(html, /音频波形校时/)
+  assert.match(html, /下一条 <kbd>Enter<\/kbd>/)
+  assert.match(html, /<kbd>Shift\+Enter<\/kbd> 换行/)
+  assert.match(html, /<summary>快捷键<\/summary>/)
+  assert.match(html, /aria-keyshortcuts="Control\+S Meta\+S"/)
+  assert.match(html, /提前 \/ 延后 0\.01 秒/)
+  assert.match(html, /Alt \+ Enter/)
+  assert.match(html, /移动播放头 0\.1 秒/)
+  assert.match(html, /删除本条（可撤回）/)
+  assert.doesNotMatch(html, /aegi-shortcuts[^>]* open/)
   assert.match(html, /后面新增/)
   assert.match(html, /另存副本/)
   assert.match(html, /覆盖原字幕/)
@@ -274,8 +393,30 @@ test('term context and romanization remain visible even when a recommendation ex
   const html = await render('GlossaryReviewPanel', { reviewReady: true, glossaryItems: [{ section: 'characters', index: 0, source: '이름', romanized: 'ireum', suggested_zh: '名字', context_text: '证据原句', blind_candidate_zh: '原句参考译文' }] })
   assert.match(html, /ireum/)
   assert.match(html, /证据原句/)
-  assert.match(html, /采用推荐：名字/)
+  assert.match(html, /填入推荐：名字/)
   assert.doesNotMatch(html, /无推荐|原句参考译文已就绪/)
+})
+
+test('OCR corrections are separate from history and one-off translations', async () => {
+  const line = { id: 12, original: '[한 아람]' }
+  const item = { section: 'characters', source: '아람', index: 0, source_lines: [line], zh: '[一个人]' }
+  const html = await render('GlossaryReviewPanel', { reviewReady: true, glossaryItems: [item] })
+  assert.match(html, /确认并记忆/)
+  assert.match(html, /仅本次/)
+  assert.match(html, /原文有误/)
+  assert.match(html, /这像整句配字/)
+  const edited = await render('GlossaryReviewPanel', { reviewReady: true,
+    glossaryItems: [{ ...item, zh: '', ocr_corrections: [{ ...line, corrected: '[한 사람]' }] }] })
+  assert.match(edited, /AI 复核原帧/)
+  assert.match(edited, /确认修正/)
+  assert.match(edited, /한 사람/)
+})
+
+test('batch download starts with a preview, not an automatic download', async () => {
+  const html = await render('BatchDownloadPanel', { modelValue: 'https://youtube.com/@Follow_Rei' })
+  assert.match(html, /解析列表/)
+  assert.doesNotMatch(html, /<textarea[^>]*disabled/)
+  assert.doesNotMatch(html, /加入队列/)
 })
 
 test('links provide direct download and preserve every OCR/cover option behind disclosures', async () => {
@@ -397,9 +538,17 @@ test('video processing keeps transforms and both overlay layers without a duplic
 test('OCR version and reuse tools remain separate, including every V2/V3 refinement action', async () => {
   const common = { has_ocr_boxes: true, has_tracks: true, has_machine_source: true, source_srt: '/sample/source.srt', v3_refined_srt: '/sample/refined.srt' }
   const html = await render('OcrDevPanel', { ocrExtractionMode: 'region_v3', debugFolders: [{ ...common, path: '/sample/v2', name: 'V2', ocr_lab_version: 'v2' }, { ...common, path: '/sample/v3', name: 'V3', ocr_lab_version: 'v3' }] })
-  assert.equal((html.match(/class="[^"]*\blab-version-card\b[^"]*"/g) || []).length, 2)
+  assert.equal((html.match(/class="[^"]*\blab-version-card\b[^"]*"/g) || []).length, 3)
   for (const text of ['2.0 从 JSON 重建', '3.0 几何精修', '3.0 文字 + 分层精修', '3.0 仅重跑分层', '2.0 分层精修', '直接 LLM 去噪', '采样帧率', '短闪段平滑', '精确时间轴']) assert(html.includes(text), text)
   assert.match(html, /<details class="studio-disclosure lab-advanced">/)
+})
+
+test('OCR 4.0 has independent controls and original-language downloads', async () => {
+  const html = await render('OcrDevPanel', { ocrExtractionMode: 'ocr4', inputVideo: '/v.mp4',
+    result4: { input_video: '/v.mp4', play_srt: '/play', source_srt: '/combined', dialogue_srt: '/dialogue', caption_srt: '/caption' } })
+  assert.match(html, /运行 OCR 4.0/)
+  assert.doesNotMatch(html, /采样帧率|精确时间轴/)
+  assert.equal((html.match(/\/api\/file\?path=/g) || []).length, 4)
 })
 
 test('compact crop controls fold numeric adjustments without removing any drag or nudge tools', async () => {

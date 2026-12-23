@@ -61,6 +61,8 @@
 <script setup>
 import { computed, useId } from 'vue'
 import AppIcon from './AppIcon.vue'
+import { taskDisplayTitle } from '../taskIdentity.js'
+import { isAgentWorkCheckpoint } from '../taskLifecycle.js'
 
 const props = defineProps({
   activeView: { type: String, required: true },
@@ -72,8 +74,8 @@ defineEmits(['select', 'new-task', 'select-session', 'close'])
 
 const icons = { agent: 'spark', toolbox: 'toolbox', 'task-history': 'history', assets: 'folder', 'new-task': 'download', 'subtitle-edit': 'edit', glossary: 'book', subtitles: 'language', 'ocr-dev': 'scan', 'asr-dev': 'audio', 'video-overlay': 'video', settings: 'settings', jobs: 'log' }
 const footerItems = computed(() => props.items.filter(item => ['settings', 'jobs'].includes(item.id)))
-function sessionTitle(item) { return String(item.result?.title || item.result?.probe?.title || item.payload?.url || '字幕任务') }
-function statusLabel(item) { return item.result?.completion_status === 'completed_manually' ? '已结束，人工已处理' : item.result?.completion_status === 'completed_with_issues' ? '已结束，有未确认项' : { running: '进行中', waiting: '待你确认', failed: '需要重试', done: '已完成', cancelled: '已中断' }[item.status] || '已保存' }
+function sessionTitle(item) { return taskDisplayTitle(item) }
+function statusLabel(item) { return isAgentWorkCheckpoint(item) ? '进度已保存，可继续' : item.result?.completion_status === 'completed_manually' ? '已结束，人工已处理' : item.result?.completion_status === 'completed_with_issues' ? '已结束，有未确认项' : { running: '进行中', waiting: '待你确认', failed: '需要重试', done: '已完成', cancelled: '已中断' }[item.status] || '已保存' }
 
 const headingIdPrefix = useId()
 

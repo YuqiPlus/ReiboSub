@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 
 const studio = readFileSync(new URL('./studio.css', import.meta.url), 'utf8')
 const workspaces = readFileSync(new URL('./workspaces.css', import.meta.url), 'utf8')
+const subtitleWorkspace = readFileSync(new URL('./subtitleWorkspace.css', import.meta.url), 'utf8')
 const palette = Object.fromEntries([...studio.matchAll(/(--[\w-]+):\s*(#[\da-f]{6});/gi)].map(([, key, value]) => [key, value]))
 
 function luminance(hex) {
@@ -35,17 +36,21 @@ test('green theme keeps primary buttons readable rather than reverting to black 
 
 test('edit fields and composite controls use deliberate control boundaries', () => {
   assert.match(studio, /input, select, textarea\s*\{[^}]*border-color: var\(--line-strong\)/)
-  for (const selector of ['.term-answer-row input', '.cue-editor textarea', '.cue-time-fields input', '.studio-search', '.links-composer', '.lab-version-card']) {
+  for (const selector of ['.term-answer-row input', '.studio-search', '.links-composer', '.lab-version-card']) {
     const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
     assert.match(workspaces, new RegExp(`${escaped}\\s*\\{[^}]*var\\(--line-strong\\)`))
   }
+  assert.match(subtitleWorkspace, /\.aegi-current-cue textarea\s*\{[^}]*var\(--line-strong\)/)
+  assert.match(subtitleWorkspace, /\.aegi-time-field input\s*\{[^}]*var\(--line-strong\)/)
   assert.match(workspaces, /:root :is\(input, select, textarea\):focus\s*\{[^}]*var\(--focus\)/)
 })
 
 test('selected items use an explicit accent rather than nearly-white outlines', () => {
-  for (const selector of ['.studio-tabs button.active', '.editor-studio .subtitle-edit-item.selected', '.lab-version-card.selected']) {
+  for (const selector of ['.studio-tabs button.active', '.lab-version-card.selected']) {
     const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
     assert.match(workspaces, new RegExp(`${escaped}\\s*\\{[^}]*border-color: var\\(--focus\\)`))
   }
+  assert.match(subtitleWorkspace, /\.aegi-grid tbody tr.selected th\s*\{[^}]*inset 3px 0 #2c7850/)
+  assert(contrast('#2c7850', '#d9efe0') >= 3)
   assert.doesNotMatch(studio + workspaces, /border(?:-[\w-]+)?:[^;{}]*#(?:e[0-9a-f]{5}|eee)\b/i)
 })

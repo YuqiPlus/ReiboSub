@@ -264,3 +264,39 @@ test('uses safe operation fallbacks for unknown phases and malformed progress', 
   assert.doesNotMatch(operation.message, /999|private/)
   assert.match(operation.message, /正在下载视频/)
 })
+test('ASR 3.10 shows the latest stage only, not arbitrary worker output', () => {
+  const op = agentOperationPresentation({ status: 'running', phase: 'autonomous_asr',
+    result: { current_job_name: '自主Agent：韩语 ASR 3.10', current_job_logs: ['ASR 3.10 · 1/9 a', 'ASR 3.10 · 3/9 /private'] } })
+  assert.match(op.title, /ASR 3\.10/)
+  assert.equal(op.message, '阶段 3/9 · 重叠语音分离')
+})
+
+test('Hybrid follows actual stages even when only the tail of the worker log survives', () => {
+  const show = (...logs) => agentOperationPresentation({ status: 'running', phase: 'autonomous_hybrid23',
+    result: { current_job_logs: logs } })
+  assert.equal(show('Hybrid 2.3 · 4/9 /private').message, '阶段 4/9 · Qwen 词级识别')
+  assert.match(show('ASR 3.10 · 9/9 speech', 'Hybrid 2.3 · 9/9 fusion').message, /9\/9 · 按场景/)
+  const review = show('llm_done scene-220 secret 7.0', 'unknown')
+  assert.match(review.message, /第 23 批/)
+  assert.doesNotMatch(JSON.stringify(review), /secret/)
+  assert.match(show('Hybrid 2.3 · 7/7 test').message, /7\/7 · 校准/)
+})
+
+test('glossary and translation show only their own latest batch range', () => {
+  const logs = ['glossary_batch: 1/40 cues 1-40', 'glossary_batch: 2/40 cues 41-80',
+    'translate_batch: 3/18 cues 81-120', 'translate_batch_missing: 3/18 retry ids [84]']
+  const show = phase => agentOperationPresentation({ status: 'running', phase, result: { current_job_logs: logs } })
+  assert.equal(show('generate_glossary').message, '第 2/40 批 · 字幕 41–80')
+  assert.equal(show('autonomous_translate').message, '第 3/18 批 · 字幕 81–120')
+})
+
+test('parallel translation reports completed batches rather than latest dispatch', () => {
+  const result = { current_job_logs: ['translate_progress: 8/12 reused=6 elapsed=1.0s',
+    'translate_batch: 12/12 cues 441-480'] }
+  const show = () => agentOperationPresentation({ status: 'running', phase: 'autonomous_translate', result })
+  assert.equal(show().message, '已完成 8/12 批 · 断点复用 6 批')
+  result.current_job_logs.push('translate_progress: 12/12 reused=6 elapsed=30.0s')
+  assert.match(show().message, /已完成 12\/12 批.*正在整理译文/)
+  result.current_job_logs.push('translation_audit_progress: 2/3 reused=0 elapsed=3.0s')
+  assert.equal(show().message, '核对术语和分行 · 已完成 2/3 批')
+})

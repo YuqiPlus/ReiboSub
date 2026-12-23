@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { ASR_LAB_VERSIONS, OCR_LAB_VERSIONS } from './labVersions.js'
 
 test('OCR Lab retains independent V2 and V3 IDs', () => {
-  assert.deepEqual(OCR_LAB_VERSIONS.map(v => v.id).sort(), ['region', 'region_v3'])
+  assert.deepEqual(OCR_LAB_VERSIONS.map(v => v.id).sort(), ['ocr4', 'region', 'region_v3'])
   assert(OCR_LAB_VERSIONS.every(v => v.label && v.description && v.detail))
 })
 test('ASR 2.2 keeps the backend 2.0 ID and both experimental modes remain distinct', () => {

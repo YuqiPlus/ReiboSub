@@ -1,11 +1,24 @@
 <template>
   <section class="panel ocr-dev-panel ocr-studio">
-    <header class="studio-page-head"><div><span class="studio-kicker">OCR Lab</span><h2>把画面里的字提取出来</h2><p>选择版本、框定字幕区域，再开始测试。2.0 与 3.0 的结果独立保留。</p></div></header>
+    <header class="studio-page-head"><div><span class="studio-kicker">OCR Lab</span><h2>把画面里的字提取出来</h2><p>选择识别版本和本地视频。各版本的测试结果独立保存。</p></div></header>
     <nav class="studio-tabs operation-tabs" aria-label="OCR 测试方式"><button :class="{ active: labTab === 'extract' }" :aria-pressed="labTab === 'extract'" @click="labTab = 'extract'">新建识别测试</button><button :class="{ active: labTab === 'reuse' }" :aria-pressed="labTab === 'reuse'" @click="labTab = 'reuse'">复用已有结果<span>{{ debugFolders.length }}</span></button></nav>
     <div v-show="labTab === 'extract'">
       <div class="lab-version-grid ocr-version-grid" role="group" aria-label="OCR 版本"><button v-for="version in OCR_LAB_VERSIONS" :key="version.id" class="lab-version-card" :class="{ selected: ocrExtractionMode === version.id }" :aria-pressed="ocrExtractionMode === version.id" :disabled="running" @click="$emit('update:ocrExtractionMode', version.id)"><span><b>{{ version.label }}</b><small>{{ version.badge }}</small></span><p>{{ version.description }}</p></button></div>
       <p class="lab-version-detail">{{ currentVersion?.detail }}</p>
       <div class="studio-source-picker"><label for="ocrLabInput">视频文件<input id="ocrLabInput" :value="inputVideo" :disabled="running" placeholder="选择或填写本地视频路径" @input="$emit('update:inputVideo', $event.target.value)" /></label><button class="secondary" :disabled="running" @click="$emit('open-assets')"><AppIcon name="folder" :size="16" />从素材库选择</button></div>
+      <template v-if="ocrExtractionMode === 'ocr4'">
+        <p class="lab-version-detail">全画面 4 帧 / 秒 · 过滤固定台标 · Whisper + Qwen · 抢话分轨</p>
+        <label><input type="checkbox" :checked="review4" :disabled="running" @change="$emit('update:review4', $event.target.checked)" /> 模型复核对白与配字、检查漏句</label>
+        <footer class="studio-save-bar operation-run-bar">
+          <span>{{ review4 ? '向 OCR 模型发送识别文字、位置和时间，可能产生费用；不上传音视频。' : '仅本地识别。建议启用复核以区分对白和配字。' }}</span>
+          <button :disabled="running || !inputVideo.trim()" @click="$emit('run')">{{ running ? '识别中…' : '运行 OCR 4.0' }}</button>
+        </footer>
+        <div v-if="result4?.input_video === inputVideo.trim()" class="ocr-dev-debug-actions">
+          <a v-for="[name,path] in [['播放版 · 最多三行',result4.play_srt],['完整合并',result4.source_srt],['对白',result4.dialogue_srt],['配字',result4.caption_srt]]"
+             :key="name" class="secondary mini" :href="'/api/file?path='+encodeURIComponent(path)" download>{{ name }} · SRT</a>
+        </div>
+      </template>
+      <template v-else>
       <div class="lab-basic-row"><label for="ocrLabLanguage">字幕语言<select id="ocrLabLanguage" :value="sourceLanguage" :disabled="running" @change="$emit('update:sourceLanguage', $event.target.value)"><option value="korean">韩语</option><option value="japanese">日语</option><option value="chinese">中文</option><option value="english">英语</option></select></label><p><template v-if="ocrExtractionMode === 'region_v3'">{{ shapeSummary }} · </template>{{ sampleFps }} 帧 / 秒 · {{ refineTimingBoundaries ? '边界复扫开启' : '边界复扫关闭' }} · {{ llmCleanup ? '成品精修开启' : '仅机器识别' }}</p></div>
     <OcrCropControls compact
       title="区域 OCR 与 Logo 排除"
@@ -92,6 +105,7 @@
 
       </details>
       <footer class="studio-save-bar operation-run-bar"><span>{{ llmCleanup ? '开启精修会调用模型服务；机器识别结果仍会保留。' : '只运行本机 OCR，保留原始识别结果。' }}</span><button :disabled="running || !inputVideo.trim()" @click="$emit('run')">{{ running ? 'OCR 测试运行中…' : `运行 ${currentVersion?.label || 'OCR'} 测试` }}</button></footer>
+      </template>
     </div>
     <div v-show="labTab === 'reuse'" class="lab-reuse-results">
       <div class="studio-filter-bar"><div class="studio-tabs" aria-label="调试结果版本"><button v-for="option in folderFilters" :key="option.id" :class="{ active: folderVersion === option.id }" :aria-pressed="folderVersion === option.id" @click="folderVersion = option.id">{{ option.label }}</button></div><label class="studio-search"><AppIcon name="search" :size="17" /><input v-model="folderQuery" type="search" aria-label="搜索 OCR 调试结果" placeholder="搜索素材或目录" /></label><button class="secondary mini" @click="$emit('refresh-debug-assets')">刷新结果</button></div>
@@ -147,6 +161,8 @@ import { OCR_LAB_VERSIONS } from '../labVersions.js'
 import { localModifiedLabel } from '../studioTools.js'
 
 const props = defineProps({
+  review4: Boolean,
+  result4: Object,
   inputVideo: { type: String, default: '' },
   sourceLanguage: { type: String, default: 'korean' },
   sampleFps: { type: Number, default: 6 },
@@ -183,6 +199,7 @@ const filteredFolders = computed(() => props.debugFolders.filter(folder => {
 }))
 
 defineEmits([
+  'update:review4',
   'update:inputVideo',
   'update:sourceLanguage',
   'update:sampleFps',

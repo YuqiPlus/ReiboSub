@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 import { currentLocalReview, autonomousDraftMessage, publicAgentDecision, friendlyAgentText, evidenceRefLabel, subtitleSourceLabel } from './autonomousPresentation.js'
 
 test('source label distinguishes screen extraction from audio and external captions', () => {
+  assert.match(subtitleSourceLabel({extraction_preference:'screen', source_kind:'ocr', source_pipeline:'hybrid23'}), /不补口语/)
+  assert.match(subtitleSourceLabel({extraction_preference:'speech'}), /只识别原声/)
   for (const [source_pipeline, pattern] of [['ocr4', /OCR 4\.0/], ['anchor_ko', /韩语人工/], ['anchor_en', /英语人工/]]) {
     assert.match(subtitleSourceLabel({ source_kind: 'ocr', source_pipeline }), pattern)
   }
@@ -13,7 +15,11 @@ test('source label distinguishes screen extraction from audio and external capti
     dialogue_check: { route: 'hybrid23' } }), /不完全对应.*Hybrid 2\.3/)
   assert.match(subtitleSourceLabel({ source_kind: 'ocr' }), /画面内嵌字幕/)
   assert.match(subtitleSourceLabel({ source_kind: 'asr' }), /语音识别/)
+  assert.match(subtitleSourceLabel({ source_kind: 'asr', source_pipeline: 'asr310' }), /ASR 3\.10/)
+  assert.match(subtitleSourceLabel({ source_kind: 'asr' }), /ASR 2\.2/)
   assert.match(subtitleSourceLabel({ source_kind: 'captions' }), /外挂字幕/)
+  assert.equal(subtitleSourceLabel({ source_kind: 'captions', source_pipeline: 'manual_ko' }), '原文来源：韩语人工字幕')
+  assert.match(subtitleSourceLabel({ source_kind: 'captions', source_pipeline: 'manual_ko', english_reference_count: 42 }), /韩语人工字幕.*英文人工字幕参考/)
   assert.match(subtitleSourceLabel({ screen_source_assessment: { enabled: true, status: 'present' } }), /对白字幕和独立配字需区分/)
   assert.match(subtitleSourceLabel({ screen_source_assessment: { enabled: true, status: 'present', screen_text_role: 'dialogue' } }), /内嵌对白.*优先用 OCR/)
   const voiceFirst = { enabled: true, status: 'present', screen_text_role: 'supplementary_only', primary_source_required: 'voice_with_screen_supplement' }

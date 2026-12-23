@@ -8,10 +8,13 @@ export function currentLocalReview(result) {
 }
 
 export function subtitleSourceLabel(result) {
+  if (result?.extraction_preference === 'screen') return '仅内嵌字幕 · 只保留画面对白与配字，不补口语'
+  if (result?.extraction_preference === 'speech' && !result.source_kind) return '仅语音 · 只识别原声对白'
   const assessment = result?.screen_source_assessment
   const voiceFirst = assessment?.primary_source_required === 'voice_with_screen_supplement'
   if (result?.delivery_mode === 'existing_target_subtitle') return `字幕来源：现成${targetSubtitleLabel(result.target_language)}，未重新翻译`
-  if (voiceFirst) {
+  if (result?.source_pipeline === 'manual_ko') return '原文来源：韩语人工字幕' + (result.english_reference_count ? ' ＋ 英文人工字幕参考' : '')
+  if (voiceFirst && result.source_kind !== 'ocr') {
     if (result?.source_kind === 'mixed') {
       const reference = result?.screen_supplement?.dialogue_reference_tracks > 0 ? '；画面上的实时字幕仅作对照' : ''
       return '原文来源：本地多语种语音识别 ＋ 已核实的画面配字' + reference
@@ -28,7 +31,9 @@ export function subtitleSourceLabel(result) {
     }
     return '原文来源：' + (labels[result.source_pipeline] || '画面内嵌字幕 · OCR 3.0')
   }
-  if (result?.source_kind === 'asr') return '原文来源：语音识别 · ASR 2.2'
+  if (result?.source_kind === 'asr') return result.source_pipeline === 'asr310'
+    ? '原文来源：韩语语音识别 · ASR 3.10（Whisper + Qwen）'
+    : '原文来源：语音识别 · ASR 2.2'
   if (result?.source_kind === 'captions') return '原文来源：外挂字幕'
   if (result?.source_kind === 'mixed') return '原文来源：OCR 画面配字＋原声字幕（混合）'
   if (assessment?.enabled && assessment.status === 'present') {
@@ -43,7 +48,7 @@ export function subtitleSourceLabel(result) {
 
 const publicToolNames = {
   hybrid23: 'Hybrid 2.3 · 分轨融合与视觉去噪',
-  check_dialogue: '核对画面与语音', anchor_ocr: '按人工字幕轴识别画面', ocr4: 'OCR 4.0 双轨提取',
+  check_dialogue: '核对画面与语音', manual_ko: '核验韩语人工字幕和英文参考', anchor_ocr: '按人工字幕轴识别画面', ocr4: 'OCR 4.0 双轨提取',
   inspect_target: '检查现成目标字幕', deliver_target: '交付现成目标字幕', review_target: '对照原文抽查目标字幕',
   read_subtitles: '查看字幕上下文', transcribe_clip: '局部音频核查', sample_frames: '抽帧观察',
   analyze_frames: '分析画面', ocr_trial: 'OCR 试跑', review_translation: '局部译文复核',

@@ -1,4 +1,5 @@
 export const OCR_LAB_VERSIONS = Object.freeze([
+  { id: 'ocr4', label: 'OCR 4.0', badge: '实验 · 韩语', description: '整片识别内嵌对白，语音补漏，配字独立保留。', detail: '适合说话与画面字幕基本对应的节目。只读原视频，不使用外挂字幕或旧识别结果，不翻译。' },
   { id: 'region_v3', label: 'OCR 3.0', badge: '稳定版', description: '几何提示、文字纠错与画面字 / 对白分层。', detail: '几何判断与成品精修分别保存；默认横向优先是软提示，也可在高级参数中切换形态策略。' },
   { id: 'region', label: 'OCR 2.0', badge: '独立保留', description: '区域识别与专属轨迹精修，便于继续优化和对照。', detail: '保留第二版的区域逻辑和专属精修，使用独立调试目录，不会被 3.0 覆盖。' },
 ])

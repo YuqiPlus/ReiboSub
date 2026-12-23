@@ -1,6 +1,25 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { assetRoleLabel, fileLabel, localModifiedLabel, filterLibraryProjects, projectMediaSummary, visibleSubtitleRows, projectMedia, preferredProjectSubtitle } from './studioTools.js'
+import { assetRoleLabel, fileLabel, localModifiedLabel, filterLibraryProjects, projectMediaSummary, visibleSubtitleRows, projectMedia, preferredPlaybackSubtitle, preferredProjectSubtitle } from './studioTools.js'
+
+test('assets prefer the latest formatted SRT and still recognize legacy layout copies', () => {
+  const clean = { role: 'translated', path: '/clean.srt', delivered_at: 2 }
+  const ass = { role: 'playback_ass', path: '/fixed.ass', delivered_at: 2 }
+  const subtitles = [clean, { role: 'playback_srt', path: '/stable.srt', delivered_at: 2 }, ass,
+    { ...ass, path: '/old.ass', is_archived: true, delivered_at: 3 },
+    { ...ass, path: '/test.ass', experimental: true, delivered_at: 4 }]
+  assert.equal(preferredPlaybackSubtitle({ subtitles }), subtitles[1])
+  assert.equal(preferredPlaybackSubtitle({ subtitles: [ass, clean] }), clean)
+  assert.equal(preferredProjectSubtitle({ subtitles }), clean)
+  clean.delivered_at = 5
+  assert.equal(preferredPlaybackSubtitle({ subtitles }), clean)
+})
+
+test('playback files do not replace the editor input', () => {
+  const files = [{ role: 'playback_ass', path: '/fixed.ass' }, { role: 'playback_srt', path: '/stable.srt' }]
+  assert.equal(preferredProjectSubtitle({ subtitles: files }), null)
+  assert.equal(assetRoleLabel(files[1]), '稳定排版 SRT')
+})
 
 test('BCC delivery copies never replace SRT as the subtitle-editing shortcut', () => {
   const srt = { path: '/task/zh.srt', role: 'translated', delivered_at: 1 }

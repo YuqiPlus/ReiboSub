@@ -83,6 +83,19 @@ const OCR_WORKBENCH_QUESTION_KINDS = new Set([
 
 const RUNNING_OPERATION_PRESENTATIONS = freezeEntries({
   created: { title: 'Agent 正在启动', message: '正在准备任务环境。' },
+  autonomous_probe: { title: '正在检测链接', message: '读取视频时长和可用字幕。' },
+  autonomous_sample_frames: { title: '正在抽帧', message: '从不同时间点取样，检查内嵌字幕。' },
+  autonomous_analyze_frames: { title: '正在分析画面', message: '核对画面中的对白、配字和固定标识。' },
+  autonomous_review_screen_roles: { title: '正在区分画面文字', message: '核对对白、配字与背景文字。' },
+  autonomous_ocr_trial: { title: '正在试读画面文字', message: '检查文字识别和遮罩效果。' },
+  autonomous_check_dialogue: { title: '正在核对对白', message: '对照抽样画面与原声，判断是否需要补充对白。' },
+  autonomous_ocr4: { title: 'OCR 4.0 · 提取内嵌字幕', message: '正在识别画面文字。' },
+  autonomous_inspect: { title: '正在检查原文', message: '核对字幕正文和时间轴。' },
+  autonomous_glossary: { title: '正在准备术语审核', message: '提取人名和专名，准备审核候选。' },
+  autonomous_translate: { title: '正在翻译', message: '按已确认的术语表翻译字幕。' },
+  autonomous_verify: { title: '正在验收译文', message: '核对译文和原文的对应关系。' },
+  autonomous_review_translation: { title: '正在局部复核', message: '结合前后文核查有分歧的译文。' },
+  autonomous_finish: { title: '正在生成交付文件', message: '整理字幕并保存到素材库。' },
   autonomous_download: { title: '正在保存工程视频', message: '视频保存后继续处理；已有字幕会保留，不会因此重新翻译。', download: true },
   autonomous_asr: { title: '本地识别对白', message: '正在从原声提取对白和时间轴。' },
   autonomous_hybrid23: { title: 'Hybrid 2.3 · 提取对白和画面字幕', message: '画面和口语不完全对应，正分别追踪两条时间轴，再合并去重和核查噪声。' },
@@ -198,6 +211,78 @@ function downloadOperationMessage(session, fallback) {
   return `正在下载视频。${fallback}`
 }
 
+const speechSteps = ['原声识别与对齐', '上下文复核', '重叠语音分离', '说话人分析', '分窗复听',
+  '整片语义纠错', '称呼与多人对白', '抢话复核', '双人语音融合与验收']
+const extractionSteps = ['画面文字追踪', '说话人及抢话检测', 'Whisper 词级识别', 'Qwen 词级识别', '局部分轨']
+
+// Only display known worker markers. In particular, ASR's "9/turn_asr" is
+// an internal script name, not the ninth stage of the enclosing Hybrid job.
+function extractionProgress(phase, result) {
+  const hybrid = phase === 'autonomous_hybrid23'
+  const ocr = phase === 'autonomous_ocr4'
+  if (!hybrid && !ocr && phase !== 'autonomous_asr') return null
+  const engine = hybrid ? 'Hybrid 2.3' : ocr ? 'OCR 4.0' : 'ASR 3.10'
+  if (result.current_job_name && !result.current_job_name.includes(engine)) return null
+  const logs = Array.isArray(result.current_job_logs) ? result.current_job_logs : []
+  const title = RUNNING_OPERATION_PRESENTATIONS[phase].title
+  for (let i = logs.length - 1; i >= 0; i--) {
+    const line = String(logs[i])
+    // The API only sends a rolling tail, so stage headings may already be gone.
+    const batch = hybrid && /^llm_done (?:retry-scene|scene|reconcile)-(\d{1,6})\s/.exec(line)
+    if (batch) return {
+      title: 'Hybrid 2.3 · 阶段 9/9 · 画面与对白融合',
+      message: `正在结合上下文核对分歧并去重，已处理到第 ${Math.floor(Number(batch[1]) / 10) + 1} 批。`,
+    }
+    const speech = !ocr && /^ASR 3\.10 · ([1-9])\/9 /.exec(line)
+    if (speech) return {
+      title: hybrid ? 'Hybrid 2.3 · 阶段 8/9 · 独立识别对白' : '韩语语音识别 · ASR 3.10',
+      message: `${hybrid ? 'ASR 3.10 · ' : ''}阶段 ${speech[1]}/9 · ${speechSteps[Number(speech[1]) - 1]}`,
+    }
+    const marker = /^(Hybrid 2\.3|OCR 4\.0) · ([1-9])\/([789]) /.exec(line)
+    if (!marker || marker[1] !== engine) continue
+    const step = Number(marker[2]), total = Number(marker[3])
+    const stages = hybrid
+      ? [...extractionSteps, total === 9 ? '独立提取画面对白与配字' : '整理画面与对白', '校准时间轴、去噪与配字复核',
+        ...(total === 9 ? ['ASR 3.10 独立识别整片对白', '按场景核对画面和语音，整句纠错与去重'] : [])]
+      : [...extractionSteps, '对白与配字分层', ...(total === 8 ? ['检查漏句'] : []), '合并与验收']
+    if (total === stages.length && step <= total) return { title, message: `阶段 ${step}/${total} · ${stages[step - 1]}` }
+  }
+  return null
+}
+
+function batchProgress(phase, result) {
+  const stage = ['generate_glossary', 'autonomous_glossary'].includes(phase) ? 'glossary'
+    : ['translate', 'autonomous_translate'].includes(phase) ? 'translate' : ''
+  if (!stage || !Array.isArray(result.current_job_logs)) return null
+  const title = RUNNING_OPERATION_PRESENTATIONS[phase].title
+  if (result.current_job_status === 'done') {
+    return { title, message: stage === 'glossary' ? '正在整理术语和审核候选。' : '正在整理译文。' }
+  }
+  // Parallel requests can finish out of order. A batch starting isn't progress.
+  if (stage === 'translate') {
+    for (let i = result.current_job_logs.length - 1; i >= 0; i--) {
+      const counts = /^(translate|translation_audit)_progress: (\d+)\/(\d+) reused=(\d+) elapsed=[\d.]+s$/.exec(result.current_job_logs[i])
+      if (!counts) continue
+      const [done, total, reused] = counts.slice(2).map(Number)
+      if (reused <= done && done <= total && total > 0) {
+        if (counts[1] === 'translation_audit') {
+          return { title, message: `核对术语和分行 · 已完成 ${done}/${total} 批` }
+        }
+        const detail = reused ? ` · 断点复用 ${reused} 批` : ''
+        return { title, message: `已完成 ${done}/${total} 批${detail}${done === total ? ' · 正在整理译文' : ''}` }
+      }
+    }
+  }
+  for (let i = result.current_job_logs.length - 1; i >= 0; i--) {
+    const line = String(result.current_job_logs[i])
+    const match = /^(glossary|translate)_batch: (\d+)\/(\d+) cues (\d+)-(\d+)$/.exec(line)
+    if (match && match[1] === stage && Number(match[2]) > 0 && Number(match[2]) <= Number(match[3])) {
+      return { title, message: `第 ${match[2]}/${match[3]} 批 · 字幕 ${match[4]}–${match[5]}` }
+    }
+  }
+  return null
+}
+
 /**
  * Builds a safe, user-facing description of a currently running Agent step.
  * Raw job logs, shell commands and file paths are intentionally never copied.
@@ -212,6 +297,14 @@ export function agentOperationPresentation(session) {
     detail: Number.isInteger(queue.position) && queue.position > 0 ? `当前队列位置：${queue.position}` : '',
   }
   const phase = normalizeKey(session?.phase)
+  const progress = extractionProgress(phase, session.result || {}) || batchProgress(phase, session.result || {})
+  if (progress) return progress
+  if (phase === 'autonomous_asr' && session.result?.current_job_name?.includes('ASR 3.10')) {
+    return {
+      title: '韩语语音识别 · ASR 3.10',
+      message: '正在用 Whisper 和 Qwen 处理原声，整片复核需要一些时间。',
+    }
+  }
   const presentation = RUNNING_OPERATION_PRESENTATIONS[phase]
   if (!presentation) {
     return {

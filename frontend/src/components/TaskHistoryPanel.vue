@@ -14,8 +14,11 @@
         </div>
         <p v-if="taskError(task)" class="history-card-error" :title="taskError(task)"><AppIcon name="log" :size="14" /><span>{{ taskError(task) }}</span></p>
         <p v-if="completedWithIssues(task)" class="history-review-status"><b>草稿 · 未通过验收</b><span>{{ task.quality_warning || task.stages?.translate?.quality_warning || '任务已结束，未确认项保留在复核记录中。' }}</span></p>
+        <p v-if="task.resource_queue?.state === 'waiting'" class="history-review-status"><b>{{ task.resource_queue.resource === 'local_asr' ? '本地语音识别排队中' : 'GPU 排队中' }}</b><span>轮到后自动继续，不计失败。</span></p>
+        <p class="history-review-status" :class="`review-${glossaryReviewPresentation(task).state}`"><b>术语审核 · {{ glossaryReviewPresentation(task).label }}</b><span>{{ glossaryReviewPresentation(task).message }}</span></p>
         <div class="history-card-footer">
-          <div class="history-primary-actions"><button v-if="!isCompleted(task)" :disabled="anyBusy" @click="emit('continue-task', task.id)">{{ isBusy(task) ? '处理中…' : isTaskRunning(task) ? '查看运行' : '继续任务' }}</button><button v-else class="secondary" @click="toggleDetails(task.id)">查看记录</button><button v-if="isCompleted(task) && task.payload?.agent_mode === 'autonomous' && (completedWithIssues(task) || completedManually(task))" class="secondary" :disabled="anyBusy" @click="emit('continue-task', task.id)">处理字幕</button><button v-for="entry in artifactShortcuts(task)" :key="entry.artifact.path" class="secondary" :title="entry.artifact.path" @click="openArtifact(task, entry.stage, entry.artifact)"><AppIcon :name="entry.artifact.kind === 'glossary' ? 'book' : 'log'" :size="15" />{{ entry.label }}</button></div>
+          <button v-if="task.segment_rerun_available && !isArchivedTask(task)" class="secondary" type="button" :disabled="anyBusy" title="复用本地分段证据，另开任务；不覆盖原稿" @click="emit('segment-replay', task)">分段重跑（实验）</button>
+          <div class="history-primary-actions"><button v-if="isArchivedTask(task)" class="secondary" :disabled="anyBusy" @click="emit('reopen-task', task)">恢复任务</button><button v-else-if="!isCompleted(task)" :disabled="anyBusy" @click="emit('continue-task', task.id)">{{ isBusy(task) ? '处理中…' : isTaskRunning(task) ? '查看运行' : '继续任务' }}</button><button v-else class="secondary" @click="toggleDetails(task.id)">查看记录</button><button v-if="!isArchivedTask(task)" class="secondary" :disabled="anyBusy || isTaskRunning(task)" title="暂不处理，保留视频、字幕和记录" @click="emit('archive-task', task)">归档</button><button v-for="entry in artifactShortcuts(task)" :key="entry.artifact.path" class="secondary" :title="entry.artifact.path" @click="openArtifact(task, entry.stage, entry.artifact)"><AppIcon :name="entry.artifact.kind === 'glossary' ? 'book' : 'log'" :size="15" />{{ entry.label }}</button></div>
           <button class="danger secondary history-delete-task" type="button" :disabled="anyBusy || isTaskRunning(task)" :title="isTaskRunning(task) ? '请先中断正在运行的任务' : '删除任务档案与任务产物，保留已下载视频'" @click="emit('delete-task', task)">删除任务…</button>
         </div>
         <details class="history-task-details" :open="expandedIds.has(task.id)" @toggle="setDetailsOpen(task.id, $event.target.open)"><summary>阶段记录、重跑与更多</summary>
@@ -52,7 +55,7 @@
                 {{ artifact.label }}
               </button>
               <button
-                v-if="canRerun(stage)"
+                v-if="canRerun(stage) && !isArchivedTask(task)"
                 class="secondary mini"
                 type="button"
                 :disabled="anyBusy || isTaskRunning(task)"
@@ -93,7 +96,7 @@
         </details>
 
 
-          <div class="history-manage-actions"><span>任务管理</span><button v-if="task.can_restart !== false" class="secondary mini" :disabled="anyBusy" @click="emit('restart-task', task)">从头重跑…</button><button v-if="!isCompleted(task)" class="secondary mini" :disabled="anyBusy || isTaskRunning(task)" @click="emit('complete-task', task)">标记完成</button><button v-else class="secondary mini" :disabled="anyBusy" @click="emit('reopen-task', task)">恢复为活动任务</button></div>
+          <div v-if="!isArchivedTask(task)" class="history-manage-actions"><span>任务管理</span><button v-if="task.can_restart !== false" class="secondary mini" :disabled="anyBusy" @click="emit('restart-task', task)">从头重跑…</button><button v-if="!isCompleted(task)" class="secondary mini" :disabled="anyBusy || isTaskRunning(task)" @click="emit('complete-task', task)">标记完成</button><button v-else class="secondary mini" :disabled="anyBusy" @click="emit('reopen-task', task)">恢复为活动任务</button></div>
         </details>
       </article>
     </div>
@@ -103,7 +106,9 @@
 <script setup>
 import { computed, ref } from 'vue'
 import AppIcon from './AppIcon.vue'
+import { glossaryReviewPresentation } from '../glossaryReviewFlow.js'
 import { targetSubtitleLabel } from '../translationLanguages.js'
+import { isAgentWorkCheckpoint, isArchivedTask } from '../taskLifecycle.js'
 
 const props = defineProps({
   tasks: { type: Array, default: () => [] },
@@ -118,8 +123,10 @@ const emit = defineEmits([
   'continue-task',
   'rerun-task',
   'restart-task',
+  'segment-replay',
   'complete-task',
   'reopen-task',
+  'archive-task',
   'delete-task',
   'open-glossary',
   'open-artifact',
@@ -139,15 +146,17 @@ function toggleDetails(id) { setDetailsOpen(id, !expandedIds.value.has(id)) }
 const anyBusy = computed(() => Boolean(props.busyTaskId))
 
 const filters = [
-  { id: 'all', label: '全部' },
+  { id: 'all', label: '当前任务' },
   { id: 'active', label: '进行中' },
   { id: 'attention', label: '待处理' },
   { id: 'failed', label: '失败' },
   { id: 'completed', label: '已完成' },
+  { id: 'archived', label: '已归档' },
 ]
 
 const counts = computed(() => ({
-  all: props.tasks.length,
+  all: props.tasks.filter((task) => !isArchivedTask(task)).length,
+  archived: props.tasks.filter((task) => isArchivedTask(task)).length,
   active: props.tasks.filter((task) => taskState(task) === 'active').length,
   attention: props.tasks.filter((task) => needsAttention(task)).length,
   failed: props.tasks.filter((task) => isFailed(task)).length,
@@ -171,20 +180,26 @@ const visibleTasks = computed(() => {
 })
 
 const emptyTitle = computed(() => ({
+  all: '当前没有未归档任务',
   active: '没有进行中的任务',
   attention: '没有等待处理的任务',
   failed: '没有失败任务',
   completed: '还没有已完成任务',
+  archived: '没有已归档任务',
 }[activeFilter.value] || '还没有持久化任务'))
 
 const emptyDescription = computed(() => ({
+  all: '归档的任务保留在“已归档”中，随时可以恢复。',
   active: '开始新任务后，可以随时回到这里继续。',
   attention: '当前没有需要审核、确认或恢复的阶段。',
   failed: '当前所有任务阶段均未报告失败。',
   completed: '完成的任务会保留在这里，方便再次运行。',
+  archived: '暂不处理的任务可以归档，保留视频、字幕和记录，不再提示审核。',
 }[activeFilter.value] || '任务开始后，阶段和产物会显示在这里。'))
 
 function matchesFilter(task, filter) {
+  if (filter === 'archived') return isArchivedTask(task)
+  if (isArchivedTask(task)) return false
   if (filter === 'active') return taskState(task) === 'active'
   if (filter === 'attention') return needsAttention(task)
   if (filter === 'failed') return isFailed(task)
@@ -193,12 +208,14 @@ function matchesFilter(task, filter) {
 }
 
 function isCompleted(task) {
+  if (isArchivedTask(task)) return false
   if (typeof task?.is_completed === 'boolean') return task.is_completed
   if (task?.workflow_status) return task.workflow_status === 'completed'
   return task?.current_stage === 'done'
 }
 
 function isFailed(task) {
+  if (isArchivedTask(task) || isAgentWorkCheckpoint(task)) return false
   if (task?.status === 'failed' || task?.workflow_status === 'failed') return true
   if (String(task?.current_stage || '').endsWith('_failed')) return true
   return (task?.stage_items || []).some((stage) => resolvedStageStatus(stage, task) === 'failed')
@@ -211,7 +228,9 @@ function taskError(task) {
 }
 
 function needsAttention(task) {
+  if (isArchivedTask(task)) return false
   if (isCompleted(task) || isFailed(task)) return false
+  if (isAgentWorkCheckpoint(task)) return true
   if (['waiting', 'needs_input', 'interrupted'].includes(String(task?.status || ''))) return true
   const current = String(task?.current_stage || '').toLowerCase()
   if (/(review|confirm|waiting|interrupted|attention)/.test(current)) return true
@@ -221,6 +240,7 @@ function needsAttention(task) {
 }
 
 function taskState(task) {
+  if (isArchivedTask(task)) return 'archived'
   if (isCompleted(task)) return 'completed'
   if (isFailed(task)) return 'failed'
   if (needsAttention(task)) return 'attention'
@@ -228,9 +248,11 @@ function taskState(task) {
 }
 
 function taskStateLabel(task) {
-  if (completedManually(task)) return '已结束 · 人工已处理'
+  if (isAgentWorkCheckpoint(task)) return '已暂停 · 可继续'
+  if (task?.completion_status === 'completed_manually' || task?.stages?.translate?.completion_status === 'completed_manually') return '已结束 · 人工已处理'
   if (completedWithIssues(task)) return '已结束 · 有未确认项'
   return {
+    archived: '已归档',
     completed: '已完成',
     failed: '运行失败',
     attention: '等待处理',
@@ -242,15 +264,12 @@ function completedWithIssues(task) {
   return task?.completion_status === 'completed_with_issues' || task?.stages?.translate?.completion_status === 'completed_with_issues'
 }
 
-function completedManually(task) {
-  return task?.completion_status === 'completed_manually' || task?.stages?.translate?.completion_status === 'completed_manually'
-}
-
 function isBusy(task) {
   return Boolean(props.busyTaskId && String(task?.id || '') === props.busyTaskId)
 }
 
 function isTaskRunning(task) {
+  if (isArchivedTask(task)) return false
   if (isCompleted(task) || ['failed', 'cancelled', 'interrupted'].includes(String(task?.status || '')) || task?.workflow_status === 'failed' || String(task?.current_stage || '').endsWith('_failed')) return false
   if (needsAttention(task)) return false
   if (task?.status === 'running') return true
@@ -311,6 +330,7 @@ function currentStageLabel(stage) {
     autonomous_issue_review: '人工处理字幕疑点',
     autonomous_verification_review: '字幕疑点待复核',
     autonomous_review_required: '字幕疑点待复核',
+    autonomous_checkpoint: '进度已保存',
     probe: '检测中',
     probe_done: '检测完成',
     ocr_done: 'OCR 完成',
@@ -401,6 +421,8 @@ function artifactItems(stage, task = {}) {
   const candidates = [
     { kind: 'glossary', label: '打开术语表', path: stage?.glossary_path || nested.glossary_path },
     { kind: 'source_srt', label: '查看原文 SRT', path: stage?.source_srt || nested.source_srt },
+    { kind: 'playback_ass', label: '下载固定轨道 ASS', path: stage?.playback_ass || nested.playback_ass },
+    { kind: 'playback_srt', label: '下载稳定排版 SRT', path: stage?.playback_srt || nested.playback_srt },
     { kind: 'translated_srt', label: `查看${targetSubtitleLabel(task.payload?.target_language || task.target_language)}`, path: stage?.translated_srt || nested.translated_srt },
     { kind: 'translated_sidecar', label: '查看字幕副本', path: stage?.translated_sidecar || nested.translated_sidecar },
     { kind: 'translated_bcc', label: '下载 BCC 字幕', path: stage?.bcc_export?.status === 'done' ? stage.translated_bcc : '' },
@@ -430,11 +452,14 @@ function openArtifact(task, stage, artifact) {
 function artifactShortcuts(task) {
   const entries = (task.stage_items || []).flatMap(stage => artifactItems(stage, task).map(artifact => ({ stage, artifact })))
   const choose = kinds => entries.find(entry => kinds.includes(entry.artifact.kind))
-  const target = choose(['translated_srt']) || choose(['translated_sidecar', 'subtitle'])
+  const playback = task.review_passed !== false && choose(['playback_srt'])
+  const target = playback || choose(['translated_sidecar']) || choose(['translated_srt', 'subtitle'])
   const source = choose(['source_srt'])
   const glossary = choose(['glossary'])
   const seen = new Set()
-  return [[target, target?.artifact.kind === 'subtitle' ? '打开字幕' : `打开${targetSubtitleLabel(task.payload?.target_language || task.target_language)}`], [source, '打开原文字幕'], [glossary, '查看术语表']].flatMap(([entry, label]) => {
+  const targetLabel = playback ? playback.artifact.label :
+    target?.artifact.kind === 'subtitle' ? '打开字幕' : `打开${targetSubtitleLabel(task.payload?.target_language || task.target_language)}`
+  return [[target, targetLabel], [source, '打开原文字幕'], [glossary, '查看术语表']].flatMap(([entry, label]) => {
     if (!entry || seen.has(entry.artifact.path)) return []
     seen.add(entry.artifact.path)
     return [{ ...entry, label }]
@@ -448,6 +473,8 @@ function archiveArtifactLabel(artifact) {
     reference_srt: '旧版参考 SRT',
     glossary_path: '旧版术语表',
     translated_srt: `旧版${targetSubtitleLabel(language)}`,
+    playback_srt: '旧版稳定排版 SRT',
+    playback_ass: '旧版固定轨道 ASS',
     translated_sidecar: '旧版字幕副本',
     translated_bcc: '旧版 BCC 字幕',
     subtitle_path: '旧版字幕',

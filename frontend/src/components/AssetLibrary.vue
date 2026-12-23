@@ -40,7 +40,7 @@
         <component v-if="showPreview && previewMedia" :is="previewMedia.kind" :key="previewMedia.path" class="library-media-preview" controls playsinline preload="metadata" :src="fileUrl(previewMedia.path)" :aria-label="selectedProject.name" />
         <section v-if="selectedProject.videos?.length" class="library-file-section"><h4>视频</h4><AssetList :items="selectedProject.videos"><template #actions="{ item }"><button class="secondary mini" :disabled="localVideo === item.path" @click="$emit('use-video', item.path)">{{ localVideo === item.path ? '当前媒体' : '设为当前' }}</button><button class="secondary mini" @click="$emit('use-media-asr', item.path)">语音识别</button><button class="secondary mini" @click="$emit('use-video-ocr', item.path)">提取画面字幕</button></template></AssetList></section>
         <section v-if="selectedProject.audios?.length" class="library-file-section"><h4>音频</h4><AssetList :items="selectedProject.audios"><template #actions="{ item }"><button class="secondary mini" :disabled="localVideo === item.path" @click="$emit('use-audio', item.path)">{{ localVideo === item.path ? '当前媒体' : '设为当前' }}</button><button class="secondary mini" @click="$emit('use-media-asr', item.path)">语音识别</button><button class="ghost mini" @click="copyPath(item.path)">复制路径</button></template></AssetList></section>
-        <section v-if="selectedProject.subtitles?.length" class="library-file-section"><h4>字幕</h4><AssetList :items="selectedProject.subtitles"><template #actions="{ item }"><button v-if="!item.path.toLowerCase().endsWith('.bcc')" class="mini" @click="$emit('edit-subtitle', { path: item.path, videoPath: selectedProject.primary_video || selectedProject.videos?.[0]?.path || '' })">精修字幕</button><button v-if="!item.path.toLowerCase().endsWith('.bcc')" class="secondary mini" @click="$emit('use-subtitle', item.path)">用于翻译</button><a class="button-link" :href="fileUrl(item.path)" download>{{ item.path.toLowerCase().endsWith('.bcc') ? '下载 BCC' : '下载' }}</a></template></AssetList></section>
+        <section v-if="selectedProject.subtitles?.length" class="library-file-section"><h4>字幕</h4><AssetList :items="subtitleFiles"><template #actions="{ item }"><button v-if="!item.role?.startsWith('playback_') && !item.path.toLowerCase().endsWith('.bcc')" class="mini" @click="$emit('edit-subtitle', { path: item.path, videoPath: selectedProject.primary_video || selectedProject.videos?.[0]?.path || '' })">精修字幕</button><button v-if="!item.role?.startsWith('playback_') && !item.path.toLowerCase().endsWith('.bcc')" class="secondary mini" @click="$emit('use-subtitle', item.path)">用于翻译</button><a class="button-link" :href="fileUrl(item.path)" download><span v-if="item === playback && item.path.toLowerCase().endsWith('.srt')">标准版 · </span>{{ item.role === 'playback_srt' ? '下载稳定排版 SRT' : item.role === 'playback_ass' ? '下载固定轨道 ASS' : item.path.toLowerCase().endsWith('.bcc') ? '下载 BCC' : '下载' }}</a></template></AssetList></section>
         <details class="studio-disclosure library-project-info"><summary>文件位置与项目管理</summary><p class="path">{{ selectedProject.path }}</p><div class="toolbar"><button class="ghost mini" @click="copyPath(selectedProject.path)">复制目录</button><button v-if="selectedProject.source_url" class="ghost mini" @click="copyPath(selectedProject.source_url)">复制来源链接</button><button v-if="selectedProject.manifest_path" class="ghost mini" @click="copyPath(selectedProject.manifest_path)">复制配置路径</button><label class="ghost-file">更换封面<input type="file" accept="image/*" @change="selectProjectCover(selectedProject, $event)" /></label><button v-if="projectCover(selectedProject)" class="ghost mini" @click="copyPath(projectCover(selectedProject))">复制封面路径</button></div><p v-if="selectedProject.source_url" class="path">{{ selectedProject.normalized_url || selectedProject.source_url }}</p><AssetList v-if="selectedProject.others?.length" :items="selectedProject.others"><template #actions="{ item }"><button class="ghost mini" @click="copyPath(item.path)">复制路径</button></template></AssetList><button class="danger secondary mini library-delete" @click="$emit('delete-project', selectedProject)">删除素材目录…</button></details>
       </aside>
     </div>
@@ -55,7 +55,7 @@ import { computed, nextTick, ref, watch } from 'vue'
 import AssetList from './AssetList.vue'
 import { copyText } from '../clipboard.js'
 import AppIcon from './AppIcon.vue'
-import { fileLabel, filterLibraryProjects, projectMediaSummary, localModifiedLabel, preferredProjectSubtitle, projectMedia } from '../studioTools.js'
+import { fileLabel, filterLibraryProjects, projectMediaSummary, localModifiedLabel, preferredPlaybackSubtitle, preferredProjectSubtitle, projectMedia } from '../studioTools.js'
 
 const props = defineProps({
   localVideo: { type: String, default: '' },
@@ -96,6 +96,11 @@ const typeFilters = [{ id: 'all', label: '全部' }, { id: 'video', label: '视�
 const visibleProjects = computed(() => filterLibraryProjects(projects.value, { query: query.value, kind: mediaFilter.value, sort: sortBy.value }))
 const selectedProject = computed(() => visibleProjects.value.find(project => project.path === selectedProjectPath.value) || null)
 const previewMedia = computed(() => projectMedia(selectedProject.value))
+const playback = computed(() => preferredPlaybackSubtitle(selectedProject.value))
+const subtitleFiles = computed(() => {
+  const files = selectedProject.value?.subtitles || []
+  return playback.value ? [playback.value, ...files.filter(item => item !== playback.value)] : files
+})
 const projectSummary = projectMediaSummary
 const actionFeedback = computed(() => {
   if (props.statusClass !== 'ok' || /^(已扫描|已选择当前)/.test(props.status)) return ''

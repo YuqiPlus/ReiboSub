@@ -23,11 +23,11 @@ async function requestJson(path, method, payload) {
   return data
 }
 
-export async function getJson(path) {
-  const response = await fetch(path)
+export async function getJson(path, { signal } = {}) {
+  const response = await fetch(path, { signal })
   const data = await response.json()
   if (!response.ok) {
-    throw new Error(data.error || 'request failed')
+    throw Object.assign(new Error(data.error || 'request failed'), { status: response.status })
   }
   return data
 }

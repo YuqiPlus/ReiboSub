@@ -1,11 +1,13 @@
 <template>
   <div class="app-frame" :class="{ 'sidebar-open': sidebarOpen }" @keydown.esc="closeMobileNavigation">
     <button v-if="sidebarOpen" class="sidebar-backdrop" type="button" aria-label="关闭导航" @click="sidebarOpen = false"></button>
-    <SideNav :active-view="activeView" :items="navItems" :sessions="agentSessions" :selected-session-id="newAgentDraft ? '' : agentSession?.id || ''" @select="navigateTo" @new-task="openNewAgentDraft" @select-session="openSidebarSession" @close="sidebarOpen = false" />
+    <SideNav :active-view="activeView" :items="navItems" :sessions="activeAgentSessions" :selected-session-id="newAgentDraft ? '' : agentSession?.id || ''" @select="navigateTo" @new-task="openNewAgentDraft" @select-session="openSidebarSession" @close="sidebarOpen = false" />
 
     <div class="app-content">
       <HeaderBar
         :title="activePage.title"
+        :task-title="consoleTask?.title || ''"
+        :task-id="consoleTask?.id || ''"
         :sidebar-open="sidebarOpen"
         @toggle-sidebar="sidebarOpen = !sidebarOpen"
       />
@@ -18,6 +20,7 @@
           <div v-if="activeView === 'agent'" class="page-stack">
             <AgentSessionPanel
               v-model:agent-mode="agentMode"
+              v-model:extraction-preference="extractionPreference"
               v-model:url="url"
               v-model:embedded-subtitle-hint="embeddedSubtitleHint"
               v-model:embedded-subtitle-goal="embeddedSubtitleGoal"
@@ -39,7 +42,12 @@
               v-model:extra-hint="extraHint"
               :session="newAgentDraft ? null : agentSession"
               :sessions="agentSessions"
+              :connection-notice="agentConnections.get(agentSession?.id)"
               :starting="agentStarting"
+              :archiving="Boolean(taskHistoryBusyId)"
+              :retrying="retryingAgentId === agentSession?.id"
+              :segment-replay-available="Boolean(selectedSegmentReplayTask)"
+              :submissions="agentSubmissions"
               :status="agentStatus.text"
               :status-class="agentStatus.class"
               @start-agent="startAgent"
@@ -47,6 +55,9 @@
               @issue-review-updated="issueReviewUpdated"
               @cancel-agent="cancelAgent"
               @retry-agent="retryAgent"
+              @segment-replay="startSegmentedReplay(selectedSegmentReplayTask)"
+              @archive-task="archiveTaskFromConsole"
+              @restore-task="restoreTaskFromConsole"
               @select-agent="selectAgentSession"
               @open-task-history="activeView = 'task-history'"
               @open-glossary="openGlossaryFromAgent"
@@ -66,16 +77,25 @@
               @continue-task="continueTaskFromHistory"
               @rerun-task="rerunTaskFromHistory"
               @restart-task="restartTaskFromHistory"
+              @segment-replay="startSegmentedReplay"
               @complete-task="completeTaskFromHistory"
               @reopen-task="reopenTaskFromHistory"
+              @archive-task="archiveTaskFromHistory"
               @delete-task="deleteTaskFromHistory"
               @open-glossary="openTaskHistoryGlossary"
               @open-artifact="openTaskArtifact"
             />
           </div>
 
-          <div v-else-if="activeView === 'new-task'" class="page-stack">
+          <div v-else-if="activeView === 'new-task'" class="page-stack" @paste="routeBatchPaste">
+            <div class="segmented" role="group" aria-label="下载方式">
+              <button type="button" :class="{ active: !batchMode }" :aria-pressed="!batchMode" @click="batchMode = false">单个视频</button>
+              <button type="button" :class="{ active: batchMode }" :aria-pressed="batchMode" @click="batchMode = true">批量下载</button>
+            </div>
+            <BatchDownloadPanel v-if="batchMode" v-model="batchText" :jobs="jobs" :projects="assets.projects"
+              @track-batch="trackBatch" @refresh-assets="loadAssets()" @open-assets="navigateTo('assets')" />
             <VideoInputPanel
+              v-else
               v-model:url="url"
               v-model:ocr-translation-mode="ocrTranslationMode"
               v-model:source-language="sourceLanguage"
@@ -113,7 +133,7 @@
             />
 
             <VideoInfoPanel
-              v-if="probe"
+              v-if="probe && !batchMode"
               v-model:title-box="titleBox"
               :probe="probe"
               :title-status="titleStatus.text"
@@ -164,6 +184,8 @@
               v-model:refine-timing-boundaries="ocrDevRefineTimingBoundaries"
               v-model:flicker-smoothing-max-duration-seconds="ocrDevFlickerSmoothingMaxDurationSeconds"
               v-model:llm-cleanup="ocrDevLlmCleanup"
+              v-model:review4="ocr4Review"
+              :result4="ocr4Result"
               v-model:source-srt="sourceSrt"
               :debug-folders="assets.ocr_debug_folders"
               :ocr-scope="ocrScope"
@@ -178,7 +200,7 @@
               v-model:ocr-exclude-bottom-ratio="ocrExcludeBottomRatio"
               v-model:ocr-exclude-left-ratio="ocrExcludeLeftRatio"
               v-model:ocr-exclude-right-ratio="ocrExcludeRightRatio"
-              :running="ocrDevRunning"
+              :running="ocrDevRunning || Boolean(ocr4JobId)"
               :status="ocrDevStatus.text"
               :status-class="ocrDevStatus.class"
               @open-assets="activeView = 'assets'"
@@ -303,6 +325,10 @@
               :status-class="flowStatus.class"
               @load-glossary="loadGlossary"
               @apply-all-suggestions="applyAllSuggestions"
+              @apply-memory="applyAllSuggestions('history')"
+              @skip-phrases="applyAllSuggestions('phrases')"
+              @change-term="changeGlossaryTerm"
+              @memory-updated="refreshGlossaryMemory"
               @save-glossary-review="saveGlossaryReview"
               @save-glossary-text="saveGlossaryText"
               @update:glossary-editor="updateGlossaryEditor"
@@ -379,6 +405,8 @@ import HeaderBar from './components/HeaderBar.vue'
 import AgentSessionPanel from './components/AgentSessionPanel.vue'
 import TaskHistoryPanel from './components/TaskHistoryPanel.vue'
 import VideoInputPanel from './components/VideoInputPanel.vue'
+import BatchDownloadPanel from './components/BatchDownloadPanel.vue'
+import { isBatchInput } from './downloadBatches.js'
 import VideoInfoPanel from './components/VideoInfoPanel.vue'
 import TranslationFlow from './components/TranslationFlow.vue'
 import GlossaryReviewPanel from './components/GlossaryReviewPanel.vue'
@@ -391,6 +419,9 @@ import JobSidebar from './components/JobSidebar.vue'
 import SettingsPanel from './components/SettingsPanel.vue'
 import ToolboxPanel from './components/ToolboxPanel.vue'
 import { copyText } from './clipboard.js'
+import { consoleTaskIdentity } from './taskIdentity.js'
+import { createAgentTaskSubmitter } from './agentTaskSubmission.js'
+import { activeTaskSessions, isAgentWorkCheckpoint, isArchivedTask } from './taskLifecycle.js'
 import { canPresentAgentSession, createAgentSessionPoller } from './agentSessionPolling.js'
 import {
   DEFAULT_AGENT_OCR_PIPELINE_VERSION,
@@ -399,6 +430,7 @@ import {
 } from './agentOcrPipeline.js'
 import { createGlossaryReviewAutosave } from './glossaryReviewAutosave.js'
 import { mergeGlossaryCandidates } from './glossaryCandidates.js'
+import { changeTerm, confirmBatch, memoryValue } from './glossaryMemory.js'
 import {
   isProbeResponseCurrent,
   looksLikeVideoInput,
@@ -408,8 +440,8 @@ import {
 } from './linkToolState.js'
 import { translationDefaults } from './translationLanguages.js'
 import {
+  canOpenBackgroundGlossaryReview,
   canReuseOpenedGlossaryReview,
-  findGlossaryReviewSession,
   glossaryReviewKey,
   isGlossaryReviewPathForSession,
 } from './glossaryReviewFlow.js'
@@ -498,9 +530,13 @@ const ocrDevRefineTimingBoundaries = ref(true)
 const ocrDevFlickerSmoothingMaxDurationSeconds = ref(0.55)
 const ocrDevLlmCleanup = ref(true)
 const ocrDevRunning = ref(false)
+const ocr4Review = ref(true)
+const ocr4Result = ref(null)
+const ocr4JobId = ref('')
 const asrLabSourceLanguage = ref('auto')
 const asrLabChineseScript = ref('simplified')
 const agentMode = ref('autonomous')
+const extractionPreference = ref('auto')
 const asrLabModelSize = ref('large-v3')
 const asrLabVersion = ref('2.0')
 const asrLabExperimental = computed(() => ['agent-experimental', 'autonomous-experimental'].includes(asrLabVersion.value))
@@ -517,6 +553,16 @@ const asrLabJobId = ref('')
 const ocrRefinementMode = ref('none')
 const thumbnailFormat = ref('jpg')
 const videoQuality = ref('1080p')
+const batchMode = ref(false)
+const batchText = ref('')
+function routeBatchPaste(event) {
+  if (batchMode.value || event.target.id !== 'url') return
+  const text = event.clipboardData?.getData('text/plain') || ''
+  if (!isBatchInput(text)) return
+  event.preventDefault()
+  batchText.value = text.trim()
+  batchMode.value = true
+}
 const availableVideoFormats = ref([])
 const videoFormatsTitle = ref('')
 const videoFormatsLoading = ref(false)
@@ -540,13 +586,22 @@ const localVideo = ref('')
 const activeJobId = ref('')
 const activeView = ref('agent')
 const sidebarOpen = ref(window.innerWidth > 760)
-const newAgentDraft = ref(false)
 const agentSession = ref(null)
+const newAgentDraft = computed(() => !agentSession.value?.id)
+let agentSelectionSequence = 0
 const agentSessions = ref([])
+const agentConnections = reactive(new Map())
+let sessionListRetry
+const retryingAgentId = ref('')
 const agentTasks = ref([])
 const agentTasksLoading = ref(false)
 const taskHistoryBusyId = ref('')
-const agentStarting = ref(false)
+const agentSubmissions = ref([])
+const agentStarting = computed(() => agentSubmissions.value.some((item) => (
+  item.status === 'submitting' && item.url === url.value.trim()
+)))
+const recentAgentSessions = new Map()
+let agentSessionsRequestSequence = 0
 const openedGlossaryReviewKey = ref('')
 const openingGlossaryReviewKey = ref('')
 const materialUploadBusy = ref(false)
@@ -635,7 +690,7 @@ const pages = {
   },
   'ocr-dev': {
     title: 'OCR Lab',
-    description: '独立维护 OCR V2 / V3，裁框、复跑并比较调试结果。',
+    description: '测试 OCR 4.0 韩语原文提取，或使用 2.0 / 3.0 裁框和精修。',
   },
   'asr-dev': {
     title: 'ASR Lab',
@@ -652,6 +707,23 @@ const activePage = computed(() => pages[activeView.value] || pages['new-task'])
 const glossaryReviewReady = computed(() => Boolean(
   loadedGlossaryPath.value && loadedGlossaryPath.value === glossaryPath.value.trim(),
 ))
+const consoleTask = computed(() => consoleTaskIdentity({
+  view: activeView.value,
+  session: agentSession.value,
+  sessions: agentSessions.value,
+  tasks: agentTasks.value,
+  path: glossaryLoading.value ? glossaryPath.value : (glossaryReviewReady.value ? loadedGlossaryPath.value : ''),
+  newTask: newAgentDraft.value,
+}))
+const selectedSegmentReplayTask = computed(() => {
+  if (newAgentDraft.value) return null
+  const session = agentSession.value
+  const task = agentTasks.value.find((item) => item.id === session?.result?.task_id)
+  const sessionGeneration = session?.result?.run_generation
+  if (!task?.segment_rerun_available || isArchivedTask(task)
+      || (sessionGeneration && Number(sessionGeneration) !== Number(task.run_generation))) return null
+  return task
+})
 const agentGlossaryReviewActive = computed(() => (
   glossaryReviewReady.value && isGlossaryReviewPathForSession(agentSession.value, loadedGlossaryPath.value)
 ))
@@ -659,10 +731,12 @@ const jobList = computed(() => Object.values(jobs))
 const runningJobCount = computed(() => jobList.value.filter((job) => ['running', 'cancel_requested'].includes(job.status)).length)
 const failedJobCount = computed(() => jobList.value.filter((job) => job.status === 'failed').length)
 const doneJobCount = computed(() => jobList.value.filter((job) => job.status === 'done').length)
-const waitingAgentCount = computed(() => agentSessions.value.filter((session) => session.status === 'waiting').length)
+const activeAgentSessions = computed(() => activeTaskSessions(agentSessions.value))
+const waitingAgentCount = computed(() => activeAgentSessions.value.filter((session) => session.status === 'waiting' && !isAgentWorkCheckpoint(session)).length)
 const runningAgentCount = computed(() => agentSessions.value.filter((session) => session.status === 'running').length)
 const taskAttentionCount = computed(() => agentTasks.value.filter((task) => {
-  if (task.is_completed || task.workflow_status === 'completed') return false
+  if (isArchivedTask(task) || task.is_completed || task.workflow_status === 'completed') return false
+  if (isAgentWorkCheckpoint(task)) return true
   const current = String(task.current_stage || '')
   const stages = task.stage_items || []
   const failed = task.status === 'failed'
@@ -742,13 +816,19 @@ const navItems = computed(() => [
   { id: 'glossary', group: '字幕工具', label: '术语审核', badge: '' },
   { id: 'subtitles', group: '字幕工具', label: '翻译与转换', badge: '' },
   { id: 'video-overlay', group: '字幕工具', label: '视频处理', badge: '' },
-  { id: 'ocr-dev', group: '实验室', label: 'OCR Lab', hint: 'V2 / V3 独立测试', icon: 'O', badge: '' },
+  { id: 'ocr-dev', group: '实验室', label: 'OCR Lab', hint: 'V2 / V3 / V4 独立测试', icon: 'O', badge: '' },
   { id: 'asr-dev', group: '实验室', label: 'ASR Lab', hint: '提取音频文本', icon: 'R', badge: asrLabRunning.value ? '运行中' : '' },
   { id: 'settings', group: '系统', label: '设置', hint: '语言、服务与模型', icon: '⚙', badge: '' },
   { id: 'jobs', group: '系统', label: '任务日志', hint: '进度、错误与输出', icon: 'J', badge: runningJobCount.value || failedJobCount.value || '' },
 ])
 
 function navigateTo(view) {
+  // Menu navigation never selects a task. Ignore late responses from a prior click.
+  agentSelectionSequence++
+  if (view === 'agent') {
+    agentSession.value = null
+    setStatus(agentStatus, '', '')
+  }
   activeView.value = view
   if (window.innerWidth <= 760) sidebarOpen.value = false
 }
@@ -766,8 +846,8 @@ function closeMobileNavigation() {
 }
 
 function openNewAgentDraft() {
+  extractionPreference.value = 'auto'
   // Opening a composer is local navigation; existing tasks keep running.
-  newAgentDraft.value = true
   url.value = ''
   agentSourceOverride.value = null
   agentTargetOverride.value = null
@@ -783,11 +863,11 @@ async function openSidebarSession(sessionId) {
   await selectAgentSession(sessionId)
 }
 
-watch(() => agentSession.value?.id, () => { newAgentDraft.value = false })
-
 onMounted(async () => {
   window.addEventListener('keydown', onSubtitleEditorUndoShortcut)
   window.addEventListener('beforeunload', onGlossaryBeforeUnload)
+  window.addEventListener('online', resumeAgentPolling)
+  document.addEventListener('visibilitychange', resumeAgentPolling)
   await loadAppSettings({ applyDefaults: true })
   loadAssets()
   loadJobs()
@@ -798,8 +878,14 @@ onMounted(async () => {
 onUnmounted(() => {
   window.removeEventListener('keydown', onSubtitleEditorUndoShortcut)
   window.removeEventListener('beforeunload', onGlossaryBeforeUnload)
+  window.removeEventListener('online', resumeAgentPolling)
+  document.removeEventListener('visibilitychange', resumeAgentPolling)
+  ++agentSessionsRequestSequence
+  window.clearTimeout(sessionListRetry)
   glossaryAutosave.destroy()
   agentPoller.cancelAll()
+  for (const timer of pollTimers.values()) window.clearTimeout(timer)
+  pollTimers.clear()
   if (videoFormatsTimer) window.clearTimeout(videoFormatsTimer)
 })
 
@@ -1041,50 +1127,54 @@ async function fetchProviderModels(providerId) {
   }
 }
 
-async function startAgent() {
+const agentSubmitter = createAgentTaskSubmitter({
+  create: (payload) => api('/api/agent/start', payload),
+  onChange: (items) => { agentSubmissions.value = items },
+  onAccepted: (session) => {
+    recentAgentSessions.set(session.id, session)
+    agentSessions.value = [session, ...agentSessions.value.filter((item) => item.id !== session.id)]
+    scheduleAgentPoll(session.id, 500)
+    // Refresh independently; neither response may lock or replace the composer.
+    void loadAgentSessions()
+    void loadAgentTasks()
+  },
+})
+
+function startAgent() {
+  if (agentStarting.value) return
   if (!url.value.trim()) {
     setStatus(agentStatus, '先输入视频链接或 ID。', 'bad')
     return
   }
-  agentStarting.value = true
-  setStatus(agentStatus, 'Agent 正在启动...', '')
-  try {
-    const agentOcrPipeline = buildAgentOcrPipelinePayload(agentOcrPipelineVersion.value, { ocrScope: ocrScope.value })
-    const session = await api('/api/agent/start', {
-      agent_mode: agentMode.value,
-      url: url.value.trim(),
-      embedded_subtitle_hint: embeddedSubtitleHint.value,
-      embedded_subtitle_goal: agentMode.value === 'autonomous' ? 'auto' : embeddedSubtitleGoal.value,
-      source_language: agentSourceLanguage.value,
-      ocr_language: ocrLanguage.value,
-      target_language: agentTargetLanguage.value,
-      extra_hint: extraHint.value,
-      ...agentOcrPipeline,
-      ocr_crop_top_ratio: ocrCropTopRatio.value,
-      ocr_crop_bottom_ratio: ocrCropBottomRatio.value,
-      ocr_crop_left_ratio: ocrCropLeftRatio.value,
-      ocr_crop_right_ratio: ocrCropRightRatio.value,
-      ocr_exclude_enabled: ocrExcludeEnabled.value,
-      ocr_exclude_top_ratio: ocrExcludeTopRatio.value,
-      ocr_exclude_bottom_ratio: ocrExcludeBottomRatio.value,
-      ocr_exclude_left_ratio: ocrExcludeLeftRatio.value,
-      ocr_exclude_right_ratio: ocrExcludeRightRatio.value,
-    })
-    agentSession.value = session
-    newAgentDraft.value = false
-    // The new task must become the sole source of restored OCR settings.
-    // Otherwise a previously selected V1/V2 task can leak its shape/refinement
-    // settings into the first answer sent to this new V3 session.
-    restoreAgentOcrPipeline(session)
-    await loadAgentSessions()
-    await loadAgentTasks()
-    setStatus(agentStatus, 'Agent 已启动。', 'ok')
-    scheduleAgentPoll(session.id, 500)
-  } catch (error) {
-    setStatus(agentStatus, error.message, 'bad')
-  } finally {
-    agentStarting.value = false
+  setStatus(agentStatus, '', '')
+  const agentOcrPipeline = buildAgentOcrPipelinePayload(agentOcrPipelineVersion.value, { ocrScope: ocrScope.value })
+  const payload = {
+    agent_mode: agentMode.value,
+    ...(agentMode.value === 'autonomous' ? { extraction_preference: extractionPreference.value } : {}),
+    url: url.value.trim(),
+    embedded_subtitle_hint: embeddedSubtitleHint.value,
+    embedded_subtitle_goal: agentMode.value === 'autonomous' ? 'auto' : embeddedSubtitleGoal.value,
+    source_language: agentSourceLanguage.value,
+    ocr_language: ocrLanguage.value,
+    target_language: agentTargetLanguage.value,
+    extra_hint: extraHint.value,
+    ...agentOcrPipeline,
+    ocr_crop_top_ratio: ocrCropTopRatio.value,
+    ocr_crop_bottom_ratio: ocrCropBottomRatio.value,
+    ocr_crop_left_ratio: ocrCropLeftRatio.value,
+    ocr_crop_right_ratio: ocrCropRightRatio.value,
+    ocr_exclude_enabled: ocrExcludeEnabled.value,
+    ocr_exclude_top_ratio: ocrExcludeTopRatio.value,
+    ocr_exclude_bottom_ratio: ocrExcludeBottomRatio.value,
+    ocr_exclude_left_ratio: ocrExcludeLeftRatio.value,
+    ocr_exclude_right_ratio: ocrExcludeRightRatio.value,
   }
+  agentSelectionSequence++
+  agentSession.value = null
+  void agentSubmitter.submit(payload)
+  url.value = ''
+  extraHint.value = ''
+  nextTick(() => document.getElementById('agentUrl')?.focus())
 }
 
 async function answerAgent(action) {
@@ -1119,8 +1209,10 @@ async function answerAgent(action) {
       ocr_language: ocrLanguage.value,
       embedded_subtitle_goal: embeddedSubtitleGoal.value,
     })
-    agentSession.value = session
-    restoreAgentOcrPipeline(session)
+    if (isSelectedAgentSession(session.id)) {
+      agentSession.value = session
+      restoreAgentOcrPipeline(session)
+    }
     await loadAgentSessions()
     await loadAgentTasks()
     scheduleAgentPoll(session.id, 500)
@@ -1139,10 +1231,10 @@ async function cancelAgent() {
   if (!agentSession.value?.id) return
   try {
     const session = await api(`/api/agent/${agentSession.value.id}/cancel`, {})
-    agentSession.value = session
+    if (isSelectedAgentSession(session.id)) agentSession.value = session
     await loadAgentSessions()
     await loadAgentTasks()
-    setStatus(agentStatus, '已请求中断 Agent 任务。', 'bad')
+    if (isSelectedAgentSession(session.id)) setStatus(agentStatus, '已请求中断 Agent 任务。', 'bad')
     await loadJobs()
   } catch (error) {
     setStatus(agentStatus, `中断失败：${error.message}`, 'bad')
@@ -1150,24 +1242,40 @@ async function cancelAgent() {
 }
 
 async function retryAgent() {
-  if (!agentSession.value?.id) return
-  setStatus(agentStatus, '正在重试当前 Agent 阶段...', '')
+  const sessionId = agentSession.value?.id
+  if (!sessionId || retryingAgentId.value) return
+  retryingAgentId.value = sessionId
+  setStatus(agentStatus, isAgentWorkCheckpoint(agentSession.value) ? '正在恢复已保存的进度…' : '正在重试当前 Agent 阶段...', '')
   try {
-    const session = await api(`/api/agent/${agentSession.value.id}/retry`, {})
-    agentSession.value = session
+    const session = await api(`/api/agent/${sessionId}/retry`, {})
+    if (isSelectedAgentSession(sessionId)) agentSession.value = session
     await loadAgentSessions()
     await loadAgentTasks()
     scheduleAgentPoll(session.id, 500)
   } catch (error) {
-    setStatus(agentStatus, `重试失败：${error.message}`, 'bad')
+    if (isSelectedAgentSession(sessionId)) setStatus(agentStatus, `无法继续处理：${error.message}`, 'bad')
+  } finally {
+    retryingAgentId.value = ''
   }
 }
 
 const agentPoller = createAgentSessionPoller({
   setTimeout: window.setTimeout.bind(window),
   clearTimeout: window.clearTimeout.bind(window),
-  poll: (sessionId) => pollAgent(sessionId),
+  poll: (id, signal) => getJson(`/api/agent/${id}`, { signal }),
+  interval: id => document.hidden ? 12000 : activeView.value === 'agent' && isSelectedAgentSession(id) ? 1500 : 6000,
+  onSession: receiveAgentSession,
+  onConnection(id, notice) {
+    if (notice) agentConnections.set(id, notice)
+    else agentConnections.delete(id)
+  },
 })
+
+function resumeAgentPolling() {
+  if (document.hidden) return
+  if (sessionListRetry) void loadAgentSessions()
+  agentPoller.reconnect()
+}
 
 function scheduleAgentPoll(sessionId, delay = 1000) {
   agentPoller.schedule(sessionId, delay)
@@ -1177,6 +1285,10 @@ function syncAgentSessionPolls() {
   for (const session of agentSessions.value || []) {
     if (session.status === 'running') {
       if (!agentPoller.has(session.id)) scheduleAgentPoll(session.id, 1000)
+    } else if (isSelectedAgentSession(session.id) && agentSession.value.status === 'running') {
+      // A list refresh can race the last tick. Let the detail request handle
+      // the transition to review, including opening the selected glossary.
+      if (!agentPoller.has(session.id)) scheduleAgentPoll(session.id, 0)
     } else {
       agentPoller.cancel(session.id)
     }
@@ -1187,74 +1299,63 @@ function isSelectedAgentSession(sessionId) {
   return canPresentAgentSession(agentSession.value?.id, sessionId, newAgentDraft.value)
 }
 
-async function pollAgent(sessionId) {
-  try {
-    const session = await getJson(`/api/agent/${sessionId}`)
-    const selected = isSelectedAgentSession(sessionId)
-    let openedGlossaryReview = false
-    if (selected) {
-      const isNewSelection = !agentSession.value?.id || agentSession.value.id !== session.id
-      agentSession.value = session
-      if (isNewSelection) restoreAgentOcrPipeline(session)
-      if (session.result?.source_srt) sourceSrt.value = session.result.source_srt
-      if (session.result?.translated_srt) setStatus(agentStatus, `Agent 完成：${session.result.translated_srt}`, 'ok')
-      openedGlossaryReview = await openGlossaryReviewForSession(session)
-    }
-    await loadAgentSessions()
-    await loadAgentTasks()
-    if (session.status === 'running') {
-      scheduleAgentPoll(sessionId, 1000)
-      return
-    }
-    agentPoller.cancel(sessionId)
-    if (session.status === 'waiting') {
-      if (selected && !openedGlossaryReview) setStatus(agentStatus, 'Agent 等待你的确认。', '')
-      return
-    }
-    if (session.status === 'failed') {
-      if (selected) setStatus(agentStatus, session.error || 'Agent 失败。', 'bad')
-      return
-    }
-    if (session.status === 'done') {
-      if (selected) setStatus(agentStatus, 'Agent 已完成。', 'ok')
-      loadAssets(true)
-      await loadAgentSessions()
-      await loadAgentTasks()
-    }
-  } catch (error) {
-    if (isSelectedAgentSession(sessionId)) setStatus(agentStatus, error.message, 'bad')
-    scheduleAgentPoll(sessionId, 2000)
+function receiveAgentSession(session) {
+  const index = agentSessions.value.findIndex(row => row.id === session.id)
+  const previous = agentSessions.value[index]
+  if (previous?.updated_at > session.updated_at) return
+  if (index >= 0) agentSessions.value[index] = session
+  else agentSessions.value.unshift(session)
+  if (recentAgentSessions.has(session.id)) recentAgentSessions.set(session.id, session)
+
+  const selected = isSelectedAgentSession(session.id)
+  const wasRunning = selected && agentSession.value.status === 'running'
+  if (selected) {
+    agentSession.value = session
+    if (session.result?.source_srt) sourceSrt.value = session.result.source_srt
+  }
+  if (session.status === 'running') {
+    if (activeView.value === 'task-history' && previous?.phase !== session.phase) void refreshAgentTasks()
+    return
+  }
+
+  // Refresh the persistent history only at a boundary, never on every progress tick.
+  void loadAgentTasks()
+  if (session.status === 'done') void loadAssets(true)
+  if (!selected) return
+  if (session.status === 'waiting') {
+    setStatus(agentStatus, isAgentWorkCheckpoint(session) ? '进度已保存，随时可以继续。' : 'Agent 等待你的确认。', '')
+    if (wasRunning) void openGlossaryReviewForSession(session, { background: true })
+  } else if (session.status === 'failed') {
+    const paused = isAgentWorkCheckpoint(session)
+    setStatus(agentStatus, paused ? '进度已保存，随时可以继续。' : (session.error || 'Agent 失败。'), paused ? '' : 'bad')
+  } else if (session.status === 'done') {
+    setStatus(agentStatus, 'Agent 已完成。', 'ok')
   }
 }
 
 async function loadAgentSessions() {
+  window.clearTimeout(sessionListRetry)
+  sessionListRetry = null
+  const requestSequence = ++agentSessionsRequestSequence
   try {
-    const result = await getJson('/api/agent')
-    agentSessions.value = result.sessions || []
-    syncAgentSessionPolls()
-    await openWaitingGlossaryReviewFromSessions()
-    if (!newAgentDraft.value && !agentSession.value?.id && agentSessions.value.length) {
-      const preferred = agentSessions.value.find((session) => ['waiting', 'running'].includes(session.status))
-        || agentSessions.value[0]
-      agentSession.value = preferred
-      restoreAgentOcrPipeline(preferred)
+    const result = await getJson('/api/agent', { signal: AbortSignal.timeout(20000) })
+    if (requestSequence !== agentSessionsRequestSequence) return
+    const current = new Map(agentSessions.value.map(item => [item.id, item]))
+    const sessions = (result.sessions || []).map(item => {
+      const local = current.get(item.id)
+      return local?.updated_at > item.updated_at ? local : item
+    })
+    for (const session of sessions) recentAgentSessions.delete(session.id)
+    agentSessions.value = [...recentAgentSessions.values(), ...sessions]
+    for (const id of current.keys()) {
+      if (!agentSessions.value.some(item => item.id === id)) agentPoller.cancel(id)
     }
+    syncAgentSessionPolls()
   } catch {
-    agentSessions.value = agentSessions.value || []
+    if (requestSequence === agentSessionsRequestSequence) {
+      sessionListRetry = window.setTimeout(loadAgentSessions, 10000)
+    }
   }
-}
-
-async function openWaitingGlossaryReviewFromSessions() {
-  if (newAgentDraft.value) return false
-  const currentSession = agentSession.value
-  const reviewSession = findGlossaryReviewSession(agentSessions.value, currentSession?.id || '')
-  if (!reviewSession) return false
-  if (currentSession?.status === 'running' && currentSession.id !== reviewSession.id) return false
-  if (!currentSession?.id || currentSession.id !== reviewSession.id) {
-    agentSession.value = reviewSession
-    restoreAgentOcrPipeline(reviewSession)
-  }
-  return openGlossaryReviewForSession(reviewSession)
 }
 
 async function loadAgentTasks({ throwOnError = false } = {}) {
@@ -1284,18 +1385,30 @@ async function refreshAgentTasks() {
 }
 
 async function selectAgentSession(sessionId) {
+  const selection = ++agentSelectionSequence
+  const cached = agentSessions.value.find(item => item.id === sessionId)
+  if (cached) {
+    agentSession.value = cached
+    restoreAgentOcrPipeline(cached)
+    setStatus(agentStatus, '', '')
+    if (cached.status === 'running') {
+      scheduleAgentPoll(sessionId, 0)
+      return cached
+    }
+  }
   try {
     const session = await getJson(`/api/agent/${sessionId}`)
+    if (selection !== agentSelectionSequence) return null
+    agentConnections.delete(sessionId)
     agentSession.value = session
-    newAgentDraft.value = false
     restoreAgentOcrPipeline(session)
     setStatus(agentStatus, `已切换到 Agent 任务：${session.id}`, '')
-    const openedGlossaryReview = await openGlossaryReviewForSession(session)
     if (session.status === 'running') scheduleAgentPoll(session.id, 500)
-    return openedGlossaryReview
+    return session
   } catch (error) {
+    if (selection !== agentSelectionSequence) return null
     setStatus(agentStatus, error.message, 'bad')
-    return false
+    return null
   }
 }
 
@@ -1321,14 +1434,16 @@ async function continueTaskFromHistory(taskId) {
   taskHistoryBusyId.value = String(taskId)
   setStatus(taskHistoryStatus, '正在恢复任务现场...', '')
   try {
+    const generation = Number(agentTasks.value.find((task) => String(task.id) === String(taskId))?.run_generation || 1)
     const liveSession = (agentSessions.value || []).find((session) => (
-      ['running', 'waiting'].includes(session.status)
+      (['running', 'waiting'].includes(session.status) || isAgentWorkCheckpoint(session))
       && String(session.result?.task_id || '') === String(taskId)
+      && Number(session.result?.run_generation || 1) === generation
     ))
     if (liveSession) {
-      const openedGlossaryReview = await selectAgentSession(liveSession.id)
-      setStatus(taskHistoryStatus, `已切换到正在运行的任务 ${taskId}。`, 'ok')
-      if (!openedGlossaryReview) activeView.value = 'agent'
+      if (!await selectAgentSession(liveSession.id)) return
+      setStatus(taskHistoryStatus, '已打开任务进度。', 'ok')
+      activeView.value = 'agent'
       return
     }
     const continued = await continueAgentTask(taskId)
@@ -1369,6 +1484,7 @@ function restoreAgentOcrPipeline(session) {
   agentTargetOverride.value = payload.target_language || 'zh'
   if (payload.ocr_language) ocrLanguage.value = payload.ocr_language
   if (payload.embedded_subtitle_goal) embeddedSubtitleGoal.value = payload.embedded_subtitle_goal
+  extractionPreference.value = payload.extraction_preference || 'auto'
 }
 
 async function rerunAgentTask({ taskId, stage }) {
@@ -1440,6 +1556,29 @@ async function restartTaskFromHistory(task) {
   }
 }
 
+async function startSegmentedReplay(task) {
+  const taskId = String(task?.id || '')
+  if (!taskId || taskHistoryBusyId.value || !task.segment_rerun_available) return
+  if (!window.confirm('分段重跑会创建一条独立实验任务，复用本地视频和分段证据，先停在术语审核。旧任务和字幕不会被覆盖。继续吗？')) return
+  taskHistoryBusyId.value = taskId
+  const feedback = activeView.value === 'agent' ? agentStatus : taskHistoryStatus
+  setStatus(feedback, '正在创建独立分段实验…', '')
+  try {
+    const session = await api(`/api/agent-tasks/${encodeURIComponent(taskId)}/segment-replay`, {})
+    agentSession.value = session
+    restoreAgentOcrPipeline(session)
+    activeView.value = 'agent'
+    scheduleAgentPoll(session.id, 500)
+    await Promise.all([loadAgentSessions(), loadAgentTasks()])
+    setStatus(agentStatus, '已创建分段实验，旧任务未改动。', 'ok')
+    if (session.status === 'waiting') await openGlossaryReviewForSession(session)
+  } catch (error) {
+    setStatus(feedback, `分段重跑未启动：${error.message}`, 'bad')
+  } finally {
+    taskHistoryBusyId.value = ''
+  }
+}
+
 async function completeAgentTask(task) {
   const taskId = typeof task === 'string' ? task : task?.id
   if (!taskId) return
@@ -1453,6 +1592,36 @@ async function completeAgentTask(task) {
     setStatus(agentStatus, error.message, 'bad')
     return false
   }
+}
+
+async function archiveTaskFromHistory(task) {
+  const taskId = String(task?.id || '')
+  if (!taskId || taskHistoryBusyId.value) return
+  taskHistoryBusyId.value = taskId
+  try {
+    await api(`/api/agent-tasks/${taskId}/archive`, {})
+    const archive = (session) => session?.result?.task_id === taskId
+      ? { ...session, status: 'archived', is_archived: true, retryable: false, cancellable: false,
+        result: { ...session.result, task_archived: true }, glossary_review_status: null }
+      : session
+    agentSessions.value = agentSessions.value.map(archive)
+    if (agentSession.value) agentSession.value = archive(agentSession.value)
+    setStatus(taskHistoryStatus, '已归档，不再提醒审核；视频、字幕和处理记录已保留。', 'ok')
+    await Promise.all([loadAgentTasks(), loadAgentSessions()])
+  } catch (error) {
+    setStatus(taskHistoryStatus, error.message, 'bad')
+    setStatus(agentStatus, error.message, 'bad')
+  } finally {
+    taskHistoryBusyId.value = ''
+  }
+}
+
+function archiveTaskFromConsole() {
+  return archiveTaskFromHistory({ id: agentSession.value?.result?.task_id })
+}
+
+async function restoreTaskFromConsole() {
+  await reopenTaskFromHistory({ id: agentSession.value?.result?.task_id })
 }
 
 async function completeTaskFromHistory(task) {
@@ -1474,7 +1643,11 @@ async function reopenAgentTask(task) {
   const title = typeof task === 'object' ? (task.title || task.id) : taskId
   try {
     await api(`/api/agent-tasks/${taskId}/reopen`, {})
-    await loadAgentTasks()
+    await Promise.all([loadAgentTasks(), loadAgentSessions()])
+    if (agentSession.value?.result?.task_id === taskId) {
+      const updated = agentSessions.value.find((item) => item.id === agentSession.value.id)
+      if (updated) agentSession.value = updated
+    }
     setStatus(agentStatus, `已恢复流程：${title}`, 'ok')
     return true
   } catch (error) {
@@ -1544,7 +1717,7 @@ async function openTaskArtifact(payload) {
     setStatus(taskHistoryStatus, '这个阶段没有可打开的字幕文件。', 'bad')
     return
   }
-  if (payload?.kind === 'translated_bcc') {
+  if (['translated_bcc', 'playback_srt', 'playback_ass'].includes(payload?.kind)) {
     const link = document.createElement('a')
     link.href = `/api/file?path=${encodeURIComponent(path)}`
     link.download = path.split('/').at(-1)
@@ -1559,7 +1732,10 @@ async function openGlossaryFromAgent(payload) {
   const path = typeof payload === 'string' ? payload : payload?.path
   const sessionId = typeof payload === 'object' ? payload?.sessionId : ''
   const taskId = typeof payload === 'object' ? payload?.taskId : ''
-  if (sessionId && await selectAgentSession(sessionId)) return
+  if (sessionId) {
+    const session = await selectAgentSession(sessionId)
+    if (!session || await openGlossaryReviewForSession(session)) return
+  }
   if (taskId) {
     const continued = await continueAgentTask(taskId)
     if (continued?.openedGlossaryReview) return
@@ -1567,7 +1743,8 @@ async function openGlossaryFromAgent(payload) {
   await loadGlossary(path || '')
 }
 
-async function openGlossaryReviewForSession(session) {
+async function openGlossaryReviewForSession(session, { background = false } = {}) {
+  if (background && !canOpenBackgroundGlossaryReview(activeView.value)) return false
   const reviewKey = glossaryReviewKey(session)
   if (!reviewKey) {
     if (openedGlossaryReviewKey.value.startsWith(`${session?.id || ''}:`)) openedGlossaryReviewKey.value = ''
@@ -1591,7 +1768,7 @@ async function openGlossaryReviewForSession(session) {
     // Enter the review page immediately; loading/candidate generation is visible
     // there and does not require a separate "open review" click.
     activeView.value = 'glossary'
-    const loaded = await loadGlossary(reviewPath)
+    const loaded = await loadGlossary(reviewPath, { activateWhenLoaded: false })
     if (!loaded) return false
     openedGlossaryReviewKey.value = reviewKey
     setStatus(agentStatus, 'Glossary 已生成，已打开审核。保存后 Agent 将继续翻译。', 'ok')
@@ -1878,6 +2055,17 @@ async function runOcrDevelopmentTest() {
   ocrDevRunning.value = true
   setStatus(ocrDevStatus, '正在运行区域 OCR 开发测试…', '')
   try {
+    if (ocrDevExtractionMode.value === 'ocr4') {
+      const video = localVideo.value.trim()
+      const job = await api('/api/jobs/ocr4-lab', {
+        input_video: video, source_language: 'korean', llm_cleanup: ocr4Review.value,
+      })
+      ocr4JobId.value = job.id
+      ocr4Result.value = null
+      watchJob(job)
+      setStatus(ocrDevStatus, 'OCR 4.0 已提交，进度和下载链接将在这里显示。', '')
+      return
+    }
     const job = await api('/api/jobs/ocr-dev', {
       input_video: localVideo.value.trim(),
       source_language: ocrDevSourceLanguage.value,
@@ -2218,7 +2406,7 @@ async function correctAsrSubtitle() {
   }
 }
 
-async function loadGlossary(pathOverride) {
+async function loadGlossary(pathOverride, { activateWhenLoaded = true } = {}) {
   glossaryLoadFailure = ''
   const hasPathOverride = typeof pathOverride === 'string'
   const requestedPath = String(hasPathOverride ? pathOverride : glossaryPath.value).trim()
@@ -2255,7 +2443,7 @@ async function loadGlossary(pathOverride) {
     glossaryTextDirty.value = false
     glossaryAutosave.reset('idle')
     setStatus(flowStatus, `已加载 ${glossaryItems.value.length} 条 glossary。`, 'ok')
-    activeView.value = 'glossary'
+    if (activateWhenLoaded) activeView.value = 'glossary'
     if (review.candidates?.pending > 0) {
       void prepareGlossaryCandidates(requestedPath, loadGeneration)
     }
@@ -2268,6 +2456,21 @@ async function loadGlossary(pathOverride) {
     return false
   } finally {
     if (loadGeneration === glossaryLoadGeneration) glossaryLoading.value = false
+  }
+}
+
+async function refreshGlossaryMemory() {
+  const path = loadedGlossaryPath.value
+  if (!path || !glossaryReviewReady.value) return
+  try {
+    const data = await api('/api/read-glossary-items', { path })
+    if (path !== loadedGlossaryPath.value) return
+    glossaryItems.value = glossaryItems.value.map((item, i) => {
+      const other = data.items[i]
+      return other?.source === item.source ? { ...item, memory: other.memory, ocr_examples: other.ocr_examples } : item
+    })
+  } catch (error) {
+    setStatus(flowStatus, error.message, 'bad')
   }
 }
 
@@ -2314,9 +2517,10 @@ async function saveGlossaryReview() {
     const result = await api('/api/write-glossary-items', {
       path,
       items,
+      remember: true,
     })
     glossaryEditor.value = result.content || glossaryEditor.value
-    glossaryItems.value = result.items || glossaryItems.value
+    await refreshGlossaryMemory()
     glossaryAutosave.reset()
     setStatus(flowStatus, 'Glossary 审核结果已保存。', 'ok')
   } catch (error) {
@@ -2547,6 +2751,10 @@ async function cancelJob(jobId) {
     const job = await api(`/api/jobs/${jobId}/cancel`, {})
     jobs[job.id] = job
     if (['running', 'cancel_requested'].includes(job.status)) {
+      if (job.id === ocr4JobId.value) {
+        const stage = [...(job.logs || [])].reverse().find(line => line.includes('OCR 4.0 · '))
+        setStatus(ocrDevStatus, job.result?.resource_queue?.message || stage || 'OCR 4.0 准备中…', '')
+      }
       if (job.id === asrLabJobId.value && asrLabExperimental.value) {
         const stage = [...(job.logs || [])].reverse().find(line => line.includes('experiment_stage: '))
         if (stage) setStatus(asrLabStatus, stage.slice(stage.indexOf('experiment_stage: ') + 18), '')
@@ -2564,6 +2772,11 @@ function watchJob(job) {
   schedulePoll(job.id, 250)
 }
 
+function trackBatch(id) {
+  // Share the task log's single poller without changing the selected console.
+  if (!pollTimers.has(id)) schedulePoll(id, 0)
+}
+
 function schedulePoll(jobId, delay) {
   if (pollTimers.has(jobId)) {
     clearTimeout(pollTimers.get(jobId))
@@ -2573,10 +2786,23 @@ function schedulePoll(jobId, delay) {
 }
 
 async function pollJob(jobId) {
+  // The Agent already includes its active worker's progress in its response.
+  // Fetch the full worker log only in the log view or when it finishes.
+  if (activeView.value !== 'jobs' && agentSessions.value.some(session =>
+    session.status === 'running' && agentPoller.has(session.id)
+      && session.result?.current_job_id === jobId && session.result.current_job_status === 'running')) {
+    schedulePoll(jobId, 5000)
+    return
+  }
   try {
-    const job = await getJson(`/api/jobs/${jobId}`)
+    const job = await getJson(`/api/jobs/${jobId}`, { signal: AbortSignal.timeout(15000) })
+    if (flowStatus.text === `任务 ${jobId} 的进度同步暂时中断，正在自动重连。`) setStatus(flowStatus, '', '')
     jobs[job.id] = job
     if (['running', 'cancel_requested'].includes(job.status)) {
+      if (job.id === ocr4JobId.value) {
+        const stage = [...(job.logs || [])].reverse().find(line => line.includes('OCR 4.0 · '))
+        setStatus(ocrDevStatus, job.result?.resource_queue?.message || stage || 'OCR 4.0 准备中…', '')
+      }
       if (job.id === asrLabJobId.value && asrLabExperimental.value) {
         const stage = [...(job.logs || [])].reverse().find(line => line.includes('experiment_stage: '))
         if (stage) setStatus(asrLabStatus, stage.split('experiment_stage: ').pop(), '')
@@ -2601,7 +2827,7 @@ async function pollJob(jobId) {
         ].slice(-500),
         updated_at: Date.now() / 1000,
       }
-      setStatus(flowStatus, `任务状态刷新失败，正在重试：${error.message}`, 'bad')
+      if (!flowStatus.text) setStatus(flowStatus, `任务 ${jobId} 的进度同步暂时中断，正在自动重连。`, '')
       schedulePoll(jobId, 2000)
       return
     }
@@ -2611,6 +2837,16 @@ async function pollJob(jobId) {
 
 function applyJobResult(job) {
   const result = job.result || {}
+  if (job.id === ocr4JobId.value || result.kind === 'ocr4_lab') {
+    ocr4JobId.value = ''
+    if (job.status === 'done') {
+      ocr4Result.value = result
+      setStatus(ocrDevStatus, `OCR 4.0 完成 · 合并 ${result.cue_count} 条 · 模型复核 ${result.review_coverage}`, 'ok')
+    } else {
+      setStatus(ocrDevStatus, job.error || 'OCR 4.0 已停止。', 'bad')
+    }
+    return
+  }
   if (result.kind === 'asr_experiment_lab') {
     asrLabRunning.value = false
     asrLabJobId.value = ''
@@ -2672,7 +2908,9 @@ function applyJobResult(job) {
     localVideo.value = result.output_video
     setStatus(assetStatus, `视频处理完成：${result.output_video}`, 'ok')
   }
-  if (result.glossary_path) {
+  // Agent child jobs are also polled here. Only the selected Agent session
+  // may navigate from its progress page to its own glossary.
+  if (result.glossary_path && activeView.value !== 'agent') {
     if (activeView.value !== 'glossary' || !glossaryPath.value.trim() || glossaryPath.value === result.glossary_path) {
       glossaryPath.value = result.glossary_path
       glossaryEditor.value = result.content || glossaryEditor.value
@@ -2699,7 +2937,10 @@ function useProject(project) {
   const primaryMedia = project.primary_video || project.primary_audio
   if (primaryMedia) localVideo.value = primaryMedia
   if (project.source_url) url.value = project.normalized_url || project.source_url
-  const sourceSubtitle = (project.subtitles || []).find((item) => item.role === 'source') || (project.subtitles || [])[0]
+  const editable = (project.subtitles || []).filter(item => !item.role?.startsWith('playback_'))
+  const standardSubtitles = editable.filter((item) => !item.experimental)
+  const subtitles = standardSubtitles.length ? standardSubtitles : editable
+  const sourceSubtitle = subtitles.find((item) => item.role === 'source') || subtitles[0]
   if (sourceSubtitle?.path) sourceSrt.value = sourceSubtitle.path
   activeView.value = 'assets'
   setStatus(assetStatus, `已载入项目：${project.name}`, 'ok')
@@ -2939,7 +3180,7 @@ function setSubtitleEditorCueBoundary(uid, boundary, currentTime) {
     pushSubtitleEditorUndo(boundary === 'start' ? '设置开始时间' : '设置结束时间')
     const result = setSubtitleCueBoundary(subtitleEditorCues.value, uid, boundary, currentTime)
     applySubtitleEditorMutation(result.cues, uid)
-    setStatus(subtitleEditorStatus, `已用播放器当前时间设置${boundary === 'start' ? '开始' : '结束'}。`, 'ok')
+    setStatus(subtitleEditorStatus, `已设置${boundary === 'start' ? '开始' : '结束'}时间。`, 'ok')
   } catch (error) {
     discardLastSubtitleEditorUndo()
     setStatus(subtitleEditorStatus, error.message, 'bad')
@@ -3122,8 +3363,8 @@ async function focusSubtitleEditorCue(uid) {
   const selector = `[data-subtitle-textarea="${cssEscape(uid)}"]`
   const textarea = document.querySelector(selector)
   if (textarea) {
-    textarea.scrollIntoView({ behavior: 'smooth', block: 'center' })
-    textarea.focus()
+    textarea.scrollIntoView({ block: 'nearest' })
+    textarea.focus({ preventScroll: true })
   }
 }
 
@@ -3243,32 +3484,29 @@ function joinSubtitleText(left, right) {
   return [normalizeSubtitleLine(left), normalizeSubtitleLine(right)].filter(Boolean).join(' ')
 }
 
-function updateGlossaryZh({ index, zh }) {
-  glossaryItems.value = glossaryItems.value.map((item, itemIndex) => itemIndex === index ? { ...item, zh } : item)
+function changeGlossaryTerm({ index, changes }) {
+  glossaryItems.value = changeTerm(glossaryItems.value, index, changes)
   scheduleGlossaryItemsAutosave()
 }
 
-function setGlossaryReviewed({ index, reviewed }) {
-  glossaryItems.value = glossaryItems.value.map((item, itemIndex) => itemIndex === index ? { ...item, reviewed } : item)
-  scheduleGlossaryItemsAutosave()
+function updateGlossaryZh({ index, zh }) {
+  changeGlossaryTerm({ index, changes: { zh, edited: true, reviewed: false } })
+}
+
+function setGlossaryReviewed({ index, reviewed, scope }) {
+  const item = glossaryItems.value[index]
+  const zh = reviewed && !item.zh && !item.edited ? memoryValue(item) : item.zh
+  changeGlossaryTerm({ index, changes: { reviewed, zh, ...(scope ? { memory_scope: scope } : {}) } })
 }
 
 function useSuggestion(index) {
   const item = glossaryItems.value[index]
   if (!item?.suggested_zh) return
-  glossaryItems.value = glossaryItems.value.map((entry, itemIndex) => (
-    itemIndex === index ? { ...entry, zh: item.suggested_zh, reviewed: true } : entry
-  ))
-  scheduleGlossaryItemsAutosave()
+  changeGlossaryTerm({ index, changes: { zh: item.suggested_zh, edited: true, reviewed: false } })
 }
 
-function applyAllSuggestions() {
-  glossaryItems.value = glossaryItems.value.map((item) => {
-    if (!item.zh && item.suggested_zh) {
-      return { ...item, zh: item.suggested_zh, reviewed: true }
-    }
-    return item
-  })
+function applyAllSuggestions(mode = 'model') {
+  glossaryItems.value = confirmBatch(glossaryItems.value, mode)
   scheduleGlossaryItemsAutosave()
 }
 

@@ -18,15 +18,27 @@
             <b>{{ statusLabel }}</b>
           </div>
           <div class="toolbar agent-current-actions">
+            <button v-if="segmentReplayAvailable && !archived && session.status === 'done'" class="secondary mini segment-replay-action" type="button" :disabled="archiving" title="新建实验任务，不覆盖当前字幕" @click="emit('segment-replay')"><AppIcon name="history" :size="15" />分段重跑（实验）</button>
             <button class="secondary mini" type="button" @click="$emit('new-task')"><AppIcon name="compose" :size="15" />新建任务</button>
             <button v-if="session?.retryable && !archived && !workCheckpoint" class="secondary mini" type="button" @click="$emit('retry-agent')">重试当前阶段</button>
+            <button v-if="session?.result?.task_id && !archived && session.status !== 'running' && session.status !== 'queued'" class="secondary mini" type="button" :disabled="archiving" title="暂不处理，保留全部文件和记录，不再提醒审核" @click="$emit('archive-task')">归档</button>
+            <button v-if="archived" class="secondary mini" type="button" :disabled="archiving" @click="$emit('restore-task')">恢复任务</button>
             <button v-if="session?.cancellable" class="danger secondary mini" type="button" @click="$emit('cancel-agent')">中断</button>
           </div>
         </div>
       </div>
 
       <div class="agent-response-heading"><span class="assistant-avatar"><AppIcon name="language" :size="20" /></span><b>ReiboSub</b><span v-if="!operationStatus && session.status !== 'done'">{{ phaseLabel }}</span></div>
-      <p v-if="subtitleSourceLabel(session.result)" class="agent-source-note" role="status">{{ subtitleSourceLabel(session.result) }}</p>
+      <p v-if="connectionNotice" class="agent-sync-notice" role="status">{{ connectionNotice }}</p>
+      <p v-if="!archived && subtitleSourceLabel(session.result)" class="agent-source-note" role="status">{{ subtitleSourceLabel(session.result) }}</p>
+      <p v-if="session.payload?.segmented_experiment" class="agent-source-note" role="status">分段实验 · 独立保存，不覆盖旧任务。<a v-if="session.result.segment_report" :href="'/api/file?path=' + encodeURIComponent(session.result.segment_report)" download>查看分段证据</a></p>
+      <p v-if="session.result.scene_coverage_report" class="agent-source-note" role="status">已按场景核查底本<span v-if="session.result.scene_uncertain_window_count"> · {{ session.result.scene_uncertain_window_count }} 个区间仍有未确认候选</span>。<a :href="'/api/file?path=' + encodeURIComponent(session.result.scene_coverage_report)" download>查看取证记录</a></p>
+      <p v-if="!archived && session.result.local_voice_review" class="agent-source-note" role="status">
+        {{ localVoiceStatus }}。<a v-if="session.result.local_voice_review.report_path" :href="'/api/file?path=' + encodeURIComponent(session.result.local_voice_review.report_path)" download>查看原音核查记录</a>
+      </p>
+      <aside class="glossary-readiness" :class="`review-${glossaryStatus.state}`" role="status">
+        <AppIcon name="book" :size="18" /><div><b>术语审核 · {{ glossaryStatus.label }}</b><p>{{ glossaryStatus.message }}</p></div>
+      </aside>
       <section v-if="closedDraft" class="agent-question" aria-label="任务结束说明">
         <div class="question-pulse">{{ manuallyCompleted ? '任务已结束 · 人工已处理' : `任务已结束 · ${session.result.unresolved_cue_ids?.length || 1} 条未确认` }}</div>
         <h3>{{ manuallyCompleted ? '字幕已按你的选择保存' : '字幕草稿已保存，未通过验收' }}</h3>
@@ -178,14 +190,15 @@
         </div>
       </div>
 
-      <div v-if="isAutonomous && session.result.translated_srt" class="agent-decision-card agent-delivery-card">
+      <div v-if="(isAutonomous || session.status === 'done') && session.result?.translated_srt" class="agent-decision-card agent-delivery-card">
         <div class="delivery-file-icon"><AppIcon name="log" :size="21" /></div>
         <div class="delivery-heading">
           <h3>{{ closedDraft ? '已保存的字幕草稿' : session.status === 'done' ? `${deliverySubtitleLabel}${session.result.delivery_mode === 'existing_target_subtitle' ? '已就绪' : '已生成'}` : '已有字幕草稿' }}</h3>
           <span v-if="deliveryCount" class="delivery-count">{{ deliveryCount }} 条 · SRT</span>
         </div>
         <div class="delivery-actions">
-          <a class="button-link delivery-primary" :href="`/api/file?path=${encodeURIComponent(session.result.translated_srt)}`" download><AppIcon name="download" :size="15" />{{ closedDraft ? '下载字幕草稿' : `下载${deliverySubtitleLabel}` }}</a>
+          <a class="button-link delivery-primary" :href="`/api/file?path=${encodeURIComponent(playback.srt || session.result.translated_srt)}`" download><AppIcon name="download" :size="15" />{{ closedDraft ? '下载字幕草稿' : `下载${deliverySubtitleLabel} SRT` }}</a>
+          <a v-if="playback.ass" class="delivery-secondary" :href="`/api/file?path=${encodeURIComponent(playback.ass)}`" download>固定轨道 ASS</a>
           <a v-if="session.result.source_srt" class="delivery-secondary" :href="`/api/file?path=${encodeURIComponent(session.result.original_source_srt || session.result.source_srt)}`" download>{{ session.result.original_source_srt ? '完整原文' : '原文字幕' }}</a>
           <a v-if="session.result.input_video" class="delivery-secondary" :href="`/api/file?path=${encodeURIComponent(session.result.input_video)}`" download>视频</a>
           <a v-if="session.result.translated_bcc" class="delivery-secondary" :href="`/api/file?path=${encodeURIComponent(session.result.translated_bcc)}`" download>BCC 字幕</a>
@@ -193,19 +206,20 @@
         <p v-if="session.status === 'done'" class="delivery-quality-note">字幕已自动保存{{ session.result.subtitle_library_linked || session.result.input_video ? '并关联素材库' : '到服务器任务目录' }}，无需点击下载才会保存。<span v-if="session.result.translated_sidecar">字幕副本已保存到视频目录，任务版本记录保留。</span><button v-if="session.result.input_video" class="ghost mini" type="button" @click="$emit('open-view', 'assets')">打开素材库</button></p>
         <p v-if="session.result.bcc_export?.status === 'failed'" class="delivery-quality-note" role="status">{{ session.result.bcc_export.message }}</p>
         <p v-if="session.result.subtitle_delivery_warning" class="delivery-quality-note" role="status">{{ session.result.subtitle_delivery_warning }}</p>
+        <p v-if="session.result.playback_warning" class="delivery-quality-note" role="status">{{ session.result.playback_warning }}</p>
         <p v-if="session.result.thumbnail_warning" class="delivery-quality-note" role="status">{{ session.result.thumbnail_warning }}</p>
-        <p class="delivery-quality-note">{{ autonomousDraftMessage(session) }}</p>
+        <p v-if="isAutonomous" class="delivery-quality-note">{{ autonomousDraftMessage(session) }}</p>
         <p v-if="session.result.suppressed_cue_ids?.length" class="delivery-quality-note">交付副本已合并 {{ session.result.suppressed_cue_ids.length }} 条重复词尾；原稿与编号映射保留。</p>
         <p v-if="session.result.skipped_cue_ids?.length" class="delivery-quality-note">已按你的选择不翻译原第 {{ session.result.skipped_cue_ids.join('、') }} 条，当前输出已跳过；完整原文与旧版保留。</p>
       </div>
-      <p v-if="agentDecision && session.status !== 'done'" class="agent-current-summary">{{ agentDecision.summary }}</p>
+      <p v-if="!archived && agentDecision && session.status === 'running' && session.phase === 'autonomous_decide' && !session.result.autonomous_decision?.tool" class="agent-current-summary">{{ agentDecision.summary }}</p>
       <details v-if="agentDecision || session?.result?.autonomous_actions?.length" class="agent-decision-card agent-activity-details">
         <summary>处理过程<span class="agent-detail-count">{{ session.result.autonomous_actions?.length || 0 }} 项操作</span></summary>
         <template v-if="agentDecision">
           <details>
-            <summary>计划与判断依据</summary>
+            <summary>上次决策时的计划与依据</summary>
             <p>{{ agentDecision.summary }}</p>
-            <p><b>{{ session.status === 'running' ? '当前行动' : '最近行动' }}：</b>{{ agentDecision.reason }}</p>
+            <p><b>当时选择的行动：</b>{{ agentDecision.reason }}</p>
             <p v-if="agentDecision.nextCheck"><b>核对目标：</b>{{ agentDecision.nextCheck }}</p>
             <p>计划会随工具结果调整，不是固定执行流程。</p>
             <ol><li v-for="(item, i) in agentDecision.plan" :key="`plan-${i}`">{{ item }}</li></ol>
@@ -279,7 +293,7 @@
         </div>
       </div>
 
-      <div v-if="status && statusClass === 'bad'" class="status agent-status" :class="statusClass" role="alert">{{ status }}</div>
+      <div v-if="!archived && status && statusClass === 'bad'" class="status agent-status" :class="statusClass" role="alert">{{ status }}</div>
     </div>
 
     <section v-if="!session" class="agent-launchpad agent-new-task" aria-label="新建字幕任务">
@@ -290,6 +304,14 @@
         </div>
         <div class="composer-controls">
           <label class="composer-select"><AppIcon name="spark" :size="16" /><span class="sr-only">处理模式</span><select aria-label="处理模式" :value="agentMode" @change="$emit('update:agentMode', $event.target.value)"><option value="autonomous">自主 Agent · 实验</option><option value="workflow">经典工作流</option></select></label>
+          <label v-if="agentMode === 'autonomous'" class="composer-select">
+            <span class="sr-only">字幕提取偏好</span>
+            <select aria-label="字幕提取偏好" :value="extractionPreference" @change="$emit('update:extractionPreference', $event.target.value)">
+              <option value="auto">智能提取</option>
+              <option value="screen">仅内嵌字幕</option>
+              <option value="speech">仅语音</option>
+            </select>
+          </label>
           <label class="composer-select"><AppIcon name="language" :size="16" /><span class="sr-only">音源语言</span><select aria-label="音源语言" :value="sourceLanguage" @change="$emit('update:sourceLanguage', $event.target.value)"><option value="auto">自动识别语言</option><option value="korean">韩语</option><option value="japanese">日语</option><option value="english">英语</option><option value="chinese">中文</option></select></label>
           <label class="composer-select"><span>译成</span><select aria-label="目标字幕语言" :value="targetLanguage" @change="$emit('update:targetLanguage', $event.target.value)"><option v-for="language in targetLanguages" :key="language.id" :value="language.id">{{ language.label }}</option></select></label>
         </div>
@@ -299,6 +321,26 @@
           </button>
         </div>
       </form>
+
+      <p v-if="agentMode === 'autonomous'" class="agent-composer-help">
+        {{ extractionPreference === 'screen' ? '只收录画面中的节目字幕和配字，语音仅辅助校对。' :
+           extractionPreference === 'speech' ? '只转录原声对白，忽略画面文字和外挂字幕。' :
+           '优先使用可靠字幕，按场景补充未被字幕表达的对白。' }}
+      </p>
+      <p class="agent-composer-help">提交后可继续粘贴下一个链接；任务在后台处理，GPU 忙时自动排队。</p>
+      <div v-if="visibleSubmissions.length" class="agent-submission-receipts" aria-label="最近提交的任务" aria-live="polite">
+        <div v-for="item in visibleSubmissions" :key="item.id" class="agent-submission-receipt" :class="item.status">
+          <span v-if="item.status === 'submitting'" class="agent-operation-spinner" aria-hidden="true"></span>
+          <div class="agent-submission-copy">
+            <b>{{ item.status === 'submitting' ? '正在创建 · 可继续添加其他链接' : item.status === 'accepted' ? '已创建 · 已交给后台处理' : '创建未确认' }}</b>
+            <span :title="item.url">{{ submissionTitle(item) }}</span>
+            <small v-if="item.error">{{ item.error }}</small>
+          </div>
+          <button v-if="item.status === 'accepted'" class="secondary" type="button" @click="$emit('select-agent', item.sessionId)">查看任务</button>
+          <button v-else-if="item.status === 'failed'" class="secondary" type="button" @click="$emit('update:url', item.url)">重新填入链接</button>
+        </div>
+      </div>
+      <p v-if="status && statusClass === 'bad'" class="status bad" role="alert">{{ status }}</p>
 
       <div v-if="agentMode !== 'autonomous'" class="agent-context-strip agent-basic-settings">
         <div class="agent-setting">
@@ -324,7 +366,7 @@
         <summary>补充要求与能力说明 <span v-if="extraHint.trim()" class="composer-hint-set">已填写</span></summary>
         <label>补充要求<input :value="extraHint" placeholder="例如：对白和画面配字都保留，不要节目水印" @input="$emit('update:extraHint', $event.target.value)" /></label>
         <p>无需选择测试区间；按整片处理。首版视频下载与重识别工具限1小时以内，较长素材可先尝试已有外挂字幕。</p>
-        <p>B 站默认中文→英语，YouTube 保持原默认；上方可手动修改。先检查现成目标字幕。韩语内嵌对白优先参考韩英人工轴；没有可用参考轴时，画面与对白基本对应走 OCR 4.0，不完全对应走 Hybrid 2.3。无内嵌对白时用本地语音识别。翻译前仍由你确认术语；视觉分析需要支持图片的模型。</p>
+        <p>B 站默认自动识别音源，译成简体中文；两项可分别修改。先检查现成目标字幕。韩语内嵌对白优先参考韩英人工轴；没有可用参考轴时，画面与对白基本对应走 OCR 4.0，不完全对应走 Hybrid 2.3。无内嵌对白时用本地语音识别。翻译前仍由你确认术语；视觉分析需要支持图片的模型。</p>
       </details>
       <details v-else class="agent-advanced-settings">
         <summary>高级设置：语言、内嵌字幕、任务提示与 OCR 裁框</summary>
@@ -450,7 +492,9 @@ import { computed, ref, watch } from 'vue'
 import AppIcon from './AppIcon.vue'
 import AgentQuestionMedia from './AgentQuestionMedia.vue'
 import AgentIssueReview from './AgentIssueReview.vue'
+import { taskDisplayTitle } from '../taskIdentity.js'
 import { isAgentWorkCheckpoint, isArchivedTask } from '../taskLifecycle.js'
+import { glossaryReviewPresentation } from '../glossaryReviewFlow.js'
 import { targetLanguages, targetSubtitleLabel, sessionTargetLanguage } from '../translationLanguages.js'
 import { currentLocalReview, autonomousDraftMessage, publicAgentDecision, friendlyAgentText, evidenceRefLabel, subtitleSourceLabel } from '../autonomousPresentation.js'
 import OcrCropControls from './OcrCropControls.vue'
@@ -465,8 +509,8 @@ import {
 } from '../agentFlowPresentation.js'
 
 const props = defineProps({
-  retrying: { type: Boolean, default: false },
   agentMode: { type: String, default: 'workflow' },
+  extractionPreference: { type: String, default: 'auto' },
   url: { type: String, default: '' },
   embeddedSubtitleHint: { type: String, default: 'unknown' },
   embeddedSubtitleGoal: { type: String, default: 'screen_subtitle' },
@@ -489,12 +533,18 @@ const props = defineProps({
   session: { type: Object, default: null },
   sessions: { type: Array, default: () => [] },
   starting: { type: Boolean, default: false },
+  archiving: { type: Boolean, default: false },
+  retrying: { type: Boolean, default: false },
+  segmentReplayAvailable: { type: Boolean, default: false },
+  submissions: { type: Array, default: () => [] },
   status: { type: String, default: '' },
   statusClass: { type: String, default: '' },
+  connectionNotice: { type: String, default: '' },
 })
 
 const emit = defineEmits([
   'update:agentMode',
+  'update:extractionPreference',
   'update:url',
   'update:embeddedSubtitleHint',
   'update:embeddedSubtitleGoal',
@@ -518,6 +568,9 @@ const emit = defineEmits([
   'issue-review-updated',
   'cancel-agent',
   'retry-agent',
+  'segment-replay',
+  'archive-task',
+  'restore-task',
   'select-agent',
   'open-task-history',
   'open-glossary',
@@ -526,6 +579,11 @@ const emit = defineEmits([
 ])
 function submitTask() {
   if (!props.starting && props.url.trim()) emit('start-agent')
+}
+const visibleSubmissions = computed(() => props.submissions.filter((item, index) => index < 5 || item.status === 'submitting'))
+function submissionTitle(item) {
+  const session = props.sessions.find((session) => session.id === item.sessionId)
+  return session ? taskDisplayTitle(session) : item.url
 }
 const sourceLink = computed(() => {
   const value = props.session?.result?.probe?.webpage_url || props.session?.payload?.url || ''
@@ -536,6 +594,11 @@ const isAutonomous = computed(() => props.session?.payload?.agent_mode === 'auto
 const concludedWithIssues = computed(() => props.session?.result?.completion_status === 'completed_with_issues')
 const manuallyCompleted = computed(() => props.session?.result?.completion_status === 'completed_manually')
 const closedDraft = computed(() => concludedWithIssues.value || manuallyCompleted.value)
+const playback = computed(() => {
+  const result = props.session?.result
+  if (props.session?.status !== 'done' || closedDraft.value || result?.review_passed === false) return {}
+  return { srt: result?.playback_srt || result?.translated_sidecar, ass: result?.playback_ass }
+})
 const deliveryCount = computed(() => {
   const result = props.session?.result || {}
   const count = result.delivery_cue_count ?? result.autonomous_verification?.structure?.delivery_cue_count ?? result.autonomous_verification?.structure?.target_count
@@ -598,7 +661,7 @@ const autonomousToolLabels = { decide: '判断下一步', planner: '检查下一
   refine_screen_ocr: '核查画面文字候选', finalize_screen_ocr: '整理内嵌字幕', screen_supplement: '核查独立画面配字',
   voice_timeline_recovered: '复用对白并校正时间接缝', scene_evidence_recovery: '复用已有画面和音频证据',
   analyze_frames: '分析画面', ocr_trial: '试跑OCR与遮罩', ocr: '提取画面字幕', asr: '听取音频', detect_language: '判断音源语言',
-  check_dialogue: '核对画面与语音', anchor_ocr: '按人工字幕轴识别画面', ocr4: 'OCR 4.0 双轨提取',
+  check_dialogue: '核对画面与语音', manual_ko: '核验韩语人工字幕和英文参考', anchor_ocr: '按人工字幕轴识别画面', ocr4: 'OCR 4.0 双轨提取',
   hybrid23: 'Hybrid 2.3 · 分轨融合与视觉去噪',
   select_source: '选择原文', inspect: '检查原文', review_audio: '局部重听', patch: '修正原文', translate: '翻译字幕',
   verify: '检查译文', align: '校准时间', question: '需要一点线索', review_result: '局部复核已结束', issue_review: '人工处理未确认项', finish: '交付字幕',
@@ -609,9 +672,18 @@ const autonomousToolLabels = { decide: '判断下一步', planner: '检查下一
 
 const primaryActions = ['use_recommended', 'start_hybrid_anchor_ocr', 'use_cached_ocr', 'download_video_for_preview', 'run_ocr', 'run_asr', 'run_asr_with_ocr', 'probe_audio_language']
 const isGlossaryQuestion = computed(() => props.session?.phase === 'review_glossary' || props.session?.question?.kind === 'review_glossary')
+const glossaryStatus = computed(() => glossaryReviewPresentation(props.session))
 const questionOptions = computed(() => presentAgentQuestionOptions(props.session))
 const archived = computed(() => isArchivedTask(props.session))
 const workCheckpoint = computed(() => isAgentWorkCheckpoint(props.session))
+const localVoiceStatus = computed(() => {
+  const report = props.session?.result?.local_voice_review
+  const engines = report?.engines || {}
+  if (engines.whisper === 'done' && engines.qwen === 'done') return '已用本地 Whisper 和 Qwen 复核疑句'
+  if (engines.whisper === 'done') return '已用本地 Whisper 复核；Qwen 未提供有效候选'
+  if (engines.qwen === 'done') return '已取得本地 Qwen 候选，未做双模型确认'
+  return '本地复核未得到有效候选，原文已保留'
+})
 const operationStatus = computed(() => archived.value ? null : agentOperationPresentation(props.session))
 const showOcrWorkbench = computed(() => shouldShowAgentOcrWorkbench(props.session, props.inputVideo))
 
@@ -631,8 +703,7 @@ function sessionGlossaryActionLabel(item) {
 }
 
 function itemLabel(item) {
-  const title = item.result?.probe?.title || item.payload?.url || 'Agent 任务'
-  return String(title)
+  return taskDisplayTitle(item)
 }
 
 function reuseLabel(item) {
