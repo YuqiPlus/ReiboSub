@@ -63,7 +63,7 @@ Choose the experimental autonomous mode in the Agent cockpit and provide a YouTu
 
 Tools include caption discovery and reuse, subtitle-context queries, frame sampling at model-selected times, vision/OCR trials, ASR, bounded 4–30 second audio checks, source comparison, and local translation review. Vision requires a configured image-capable model; local recognition requires its optional dependencies. The model cannot run arbitrary commands, select arbitrary files, change providers, bypass human glossary review for translation, or overwrite existing translated results. Usable existing target-language captions can be delivered after checks without glossary generation or retranslation, subject to the screen-inspection requirements below.
 
-New autonomous tasks prioritize authored, burned-in subtitles. Before choosing a source, the Agent must analyze at least four frames spanning 60% of the video. If content subtitles are visible, OCR 3.0 supplies the primary text; external captions and localized audio checks are references, not substitutes. Whole-video ASR is available only after diverse sampled observations have not found burned-in subtitles, and this is not a claim about every frame. Conservative OCR crops preserve the full width and bottom edge rather than tightly cropping a few centered single-line samples. Saved experiments and explicitly scoped continuations keep their original protocols.
+In automatic mode, after checking for existing target subtitles, the Agent can use a Korean creator-uploaded track directly for Korean audio. It checks language, timing, overlaps and start/end coverage. Passing tracks keep the author's text and timing without a full OCR or ASR pass. If an English manual track is also available, the Agent aligns it to the Korean cues for glossary extraction and review. Automatic captions and machine translations are not eligible. If the Korean track fails validation, the Agent checks the picture and audio instead. English-only manual tracks can still guide OCR. Choose screen-only extraction to capture extra on-screen text omitted from a creator's track, or speech-only for audio transcription.
 
 This experiment saves raw OCR separately, then performs bounded grouped review of candidate HUD/player-ID/object-text noise. Native-script text and adjacent name/number fragments are protected; uncertain groups remain evidence rather than being discarded solely for containing Latin letters or numbers. Native dialogue anchors the per-frame machine seed, so uncertain footer IDs cannot replace it. Raw tracks, quarantine audits and final subtitles remain separate. A dedicated subprocess reuses the existing V3 final refiners with bounded requests/timeouts/output and non-thinking Doubao 2.1 generation; OCR Lab and its stable defaults are unchanged.
 
@@ -243,26 +243,33 @@ One task handles one part: no `p` means P1; `?p=2` means P2. Each part has a dis
 
 Maximum quality is limited to the formats accessible to the current session. MP4 is a container; H.264, HEVC and AV1 are codecs. The highest-quality option does not guarantee H.264; use the compatibility preset when browser/OCR playback matters.
 
+### Download a playlist or several links
+
+1. Choose **下载与链接 → 批量下载**. Paste a YouTube playlist or channel URL, a Bilibili collection/series, or up to 100 video links, one per line. In batch mode a YouTube watch URL with `list=` expands the playlist. A BV link without `p` expands all parts; use `?p=1` to request just the first. Single-video mode still downloads one video or part.
+2. Click **解析列表** to preview up to 500 entries. Select items, use **只选未下载**, or enter an inclusive range such as `1-5,8,12-15` and click **按序号选择**. Select a quality cap or best available, optionally download the cover and accessible manual subtitle tracks. Generated tracks and danmaku are excluded. Available formats, subtitles and list entries depend on platform access.
+3. **加入队列** starts background downloads, one video at a time. The queue skips existing videos by URL and part. To fetch attachments for existing videos, select those rows as well and enable **已有视频只补附件**. **暂停** takes effect after the current item; **取消批次** stops the current download and remaining items. **重试未完成** retries failed, interrupted or incomplete entries without downloading saved videos again.
+4. Return to **批量下载** for progress or **素材库** for the resulting projects. No Agent task, translation or OCR is started.
+
 ### Generate subtitles from a link
 
 1. Click **新建字幕任务** in the sidebar and paste the full URL, retaining `?p=N` for the selected Bilibili part.
 2. Check source language (**音源语言**), target (**译成**) and mode (**处理模式**). **自主 Agent · 实验** selects tools from evidence; no test range is required.
-3. Click **开始制作字幕**. The Agent saves the local video and checks sampled frames. Burned-in dialogue/captions take priority through OCR 3.0; external captions or ASR become primary only after sufficient observations find no content subtitles. If a separate visual review confirms only supplementary writing (such as album cards or a handwritten letter), the Agent can preserve that writing through OCR and combine it with an existing original-language voice subtitle track. This does not discard screen text or permit automatic captions to replace burned-in dialogue. Mixed-source screen captions are shown as [text], e.g. [Anniversary special]; dialogue and cue timing are unchanged. Configure model services and local recognition dependencies first, as described in Quick Start.
+3. Click **开始制作字幕**. The Agent saves the local video and checks sampled frames. Burned-in dialogue/captions take priority through OCR 3.0; external captions or ASR become primary only after sufficient observations find no content subtitles. If a separate visual review confirms only supplementary writing (such as album cards or a handwritten letter), the Agent can preserve that writing through OCR and combine it with an existing original-language voice subtitle track. This does not discard screen text or permit automatic captions to replace burned-in dialogue. Configure model services and local recognition dependencies first, as described in Quick Start.
 4. When translation is needed, **Glossary Review (术语审核)** opens. Fill and confirm names, titles and fixed terms, then click **全部已确认，保存并开始翻译**. This returns to the Agent and continues without a second confirmation. Usable existing target captions may instead be delivered after checks, without forced retranslation or glossary generation.
 5. Source and target SRTs are saved automatically on the server and linked to **素材库**. On completion, subtitle copies and the cover are also placed beside the video; task-owned/versioned originals remain under `outputs/agent_tasks`. The download button only copies a file to your computer, not to the server. Different existing sidecars are kept and a versioned filename is used instead of overwriting them. A missing YouTube cover retries other available sizes; failure is reported separately and does not fail an already downloaded video. **所有任务** contains artifacts and rerun controls; do not restart the entire translation solely because a target file has not appeared yet.
 
-Under **设置 → 常用设置 → 字幕自动保存与交付**, enable **YouTube 任务完成时，额外生成 BCC 字幕**, then save settings to produce both SRT and Bilibili **BCC** (`.bcc`, not `.bbc`) for subsequent YouTube deliveries, including checked existing target captions. This is a local format conversion, with no extra model/GPU requests. The option is off by default and is read when a task completes; it does not bulk-convert old results or affect Bilibili tasks. Both files appear in Assets; a conversion failure leaves SRT intact and displays a warning. Existing different BCC files are never overwritten.
+**Playback:** The standard file beside the video (e.g. `video.zh.srt`) already includes playback layout. An additional **固定轨道 ASS** is generated only when continuing lines need reserved space as other lines appear or disappear. Multiple lines alone do not trigger it. The clean task transcript stays in history; YouTube BCC export follows the global setting and excludes playback padding. Drafts keep their draft names.
 
-If the Agent cannot resolve a specific cue, use its original video/audio excerpt and submit a clue. It reviews that cue without retranslating the video. In **处理字幕未确认项**, you can enter an exact translation, keep the current one, or explicitly skip a cue in the output. Finishing saves a new version without overwriting the full working subtitles or promoting unresolved cues to machine-verified status. For an ended manual draft, **所有任务 → 处理字幕** reopens the saved choices without rerunning the Agent.
+**Bilibili BCC:** Under **设置 → 常用设置 → 字幕自动保存与交付**, enable **YouTube 任务完成时，额外生成 BCC 字幕** and save settings for subsequent YouTube deliveries, including checked existing target captions. The optional export uses the clean SRT without layout padding. It runs locally at completion, does not change older files or Bilibili tasks, and leaves the SRT intact on failure. To convert an existing fixed ASS, use **工具箱 → 格式转换 → BCC**. ReiboSub combines simultaneous lines in screen order at each timing change. BCC does not preserve ASS coordinates, font or size, so lines can still shift during playback.
 
 Defaults for new tasks:
 
 | Platform | Source language | Target language |
 | --- | --- | --- |
-| Bilibili | Chinese | English |
+| Bilibili | Auto-detect | Simplified Chinese |
 | YouTube | Saved source setting, initially Korean | Chinese |
 
-Both sides can be changed manually. Targets are Chinese, English, Japanese and Korean. Manual choices persist within the current draft even if you replace its link; click **新建字幕任务** to reset platform defaults. Saved tasks retain their saved language pair. Check the real spoken language: a Bilibili video is not necessarily Chinese.
+Both sides can be changed manually. Targets are Simplified Chinese, Traditional Chinese, English, Japanese and Korean. Manual choices persist within the current draft even if you replace its link; click **新建字幕任务** to reset platform defaults. Saved tasks retain their saved language pair. The source platform does not determine the spoken language.
 
 ### Existing subtitles and language-specific outputs
 
@@ -270,7 +277,7 @@ In **字幕工具 → 翻译与转换**, select/enter a subtitle path and choose
 
 Glossary translations, context references and verification follow the task target, with no Chinese-character requirement for non-Chinese targets. Generate/review a new target-specific glossary when changing direction. A legacy glossary without `target_language` still means Chinese; historical `zh` / `suggested_zh` field names remain compatible but hold the selected target's text.
 
-Language codes are `zh` (Chinese), `en` (English), `ja` (Japanese) and `ko` (Korean). Common outputs include `en.srt` / `<title>.en.srt`; isolated Agent versions may use `en.review_<marker>.srt` with `source.review_<marker>.srt`. Use the task download buttons or asset paths rather than searching only for `zh.srt`.
+Language codes are `zh` (Simplified Chinese), `zh-hant` (Traditional Chinese), `en` (English), `ja` (Japanese) and `ko` (Korean). Common outputs include `zh-hant.srt` / `<title>.zh-hant.srt`; isolated Agent versions may use `zh-hant.review_<marker>.srt` with `source.review_<marker>.srt`. Use the task download buttons or asset paths rather than searching only for `zh.srt`.
 
 ### Bilibili login, proxy and access
 
@@ -394,7 +401,7 @@ When the OCR device is `auto`, ReiboSub selects an available device. Individual 
 
 For ASR with `faster-whisper`, the project tries to prepend CUDA library paths from installed `nvidia-*` Python packages. If CUDA libraries are still missing, verify your environment's `nvidia-cublas-cu12` and `nvidia-cudnn-cu12` packages.
 
-The current Web ASR entry submits CUDA/float16; CPU Paddle does not make that ASR path CPU-ready. Without NVIDIA CUDA, try basic transcription through the CLI:
+The classic Web ASR entry submits CUDA/float16; CPU Paddle does not make that ASR path CPU-ready. The autonomous speech-only route may instead use local Whisper with CPU/int8. For a basic CPU transcription via the CLI:
 
 ```bash
 python -m video_translate.tools.transcribe_audio "input.mp4" \
@@ -403,6 +410,14 @@ python -m video_translate.tools.transcribe_audio "input.mp4" \
 ```
 
 This is basic faster-whisper transcription, not the complete ASR Lab 2.2 recovery/review/translation pipeline. Also check the [official faster-whisper requirements](https://github.com/SYSTRAN/faster-whisper#requirements) for CUDA/cuDNN compatibility.
+
+### Local audio review in the autonomous Agent
+
+New autonomous tasks with no visible embedded subtitles retain reliable captions. Automatic tracks with substantial overlaps or out-of-range timestamps are kept as references; they cannot seed translation. The Agent can build a new source with local Whisper ASR 2.2 and recheck short, low-confidence Korean dialogue using Whisper and optional Qwen3-ASR. For a broken reference on a recording of up to three minutes, the first Whisper pass uses continuous audio so brief speech is not cut off by a speech detector. Both engines receive the same local excerpt during a recheck. Only text evidence is exposed to the planner; no audio is uploaded. Conflicting candidates do not automatically replace the source, and glossary/name approval still uses the normal review page.
+
+Speech-derived subtitles keep a complete sentence together when it fits. Before translation, the system uses word timestamps and sentence boundaries to split longer speech at readable points, while respecting pauses and known speaker changes. Existing subtitle files and authored on-screen timing are not regrouped.
+
+Whisper uses CUDA when detected, or CPU/int8 otherwise; use `REIBOSUB_AGENT_ASR_DEVICE=cpu` to override. For optional local Qwen, set `REIBOSUB_QWEN_PYTHON` to the separate environment and place weights at `models/asr3/Qwen3-ASR-1.7B` (or set `REIBOSUB_QWEN_MODEL`). These short rechecks use CPU by default; use `REIBOSUB_QWEN_DEVICE=cuda:0` to choose a GPU. No Qwen download or provider substitution is attempted. Without Qwen, the Agent keeps the Whisper evidence and reports that it was not independently corroborated. The OCR route, saved tasks, and ASR Lab still use their own configurations.
 
 ### ASR experiments require a separate setup
 
@@ -510,10 +525,21 @@ fall back to sequential execution instead of failing.
 
 The Agent page defaults to **自主 Agent · 实验** (autonomous tool selection).
 Paste a YouTube or ordinary Bilibili video link; no test interval is required. A bounded controller chooses
-among existing subtitle tracks, frame sampling, visual analysis, OCR 3.0, ASR 2.2,
+among existing subtitle tracks, frame sampling, visual analysis, OCR 3.0 / 4.0, ASR 2.2,
 local Korean audio review, translation, and verification. It records each tool
 choice and asks for a short clue or explicit candidate confirmation when evidence
 is insufficient. Tool limits and prerequisites are enforced outside the model.
+
+New Korean link tasks check for usable target captions first. For burned-in
+dialogue, the Agent checks manual Korean, then English reference tracks and
+runs OCR on their timestamps. Platform ASR and machine translations are not
+reference axes. Without a usable reference, it compares sampled screen text
+with local Whisper speech, adding up to eight local samples when uncertain.
+Close matches can use experimental OCR 4.0 (CUDA, local speech models and
+configured LLM refinement); partial matches use scene review. OCR 3.0 remains
+the fallback. Without sampled dialogue subtitles the Agent uses local ASR
+and checks any independent on-screen captions separately. You don't need
+to run OCR Lab first. See the task's source label and action log for the route.
 
 Source selection is autonomous, but **Glossary review is a required human step**
 before formal translation. The Agent prepares context translations before opening
