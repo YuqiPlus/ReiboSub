@@ -27,7 +27,7 @@ def convert_subtitle_file(
         out = source.with_suffix(f".{fmt}")
     else:
         out = out.expanduser().resolve()
-    cues = read_subtitle_file(source)
+    cues = read_subtitle_file(source, for_bcc=fmt == "bcc")
     write_subtitle_file(cues, out, fmt)
     return out
 
@@ -41,7 +41,7 @@ def normalize_subtitle_format(value: str) -> str:
     return fmt
 
 
-def read_subtitle_file(path: Path) -> list[SubtitleCue]:
+def read_subtitle_file(path: Path, *, for_bcc: bool = False) -> list[SubtitleCue]:
     fmt = normalize_subtitle_format(path.suffix[1:])
     if fmt == "srt":
         return read_srt(path)
@@ -52,7 +52,7 @@ def read_subtitle_file(path: Path) -> list[SubtitleCue]:
     if fmt == "json":
         return _read_json(path)
     if fmt in {"ass", "ssa"}:
-        return _read_ass(path)
+        return _read_ass(path, combine_lanes=for_bcc)
     if fmt == "lrc":
         return _read_lrc(path)
     if fmt == "txt":
@@ -174,8 +174,36 @@ def _write_json(cues: list[SubtitleCue], path: Path) -> None:
     path.write_text(json.dumps({"cues": [cue.to_dict() for cue in cues]}, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def _read_ass(path: Path) -> list[SubtitleCue]:
+def _combine_fixed_lanes(cues: list[SubtitleCue], heights: list[int]) -> list[SubtitleCue]:
+    """BCC has one bottom block: split on every lane change and read top to bottom."""
+    changes: dict[float, list[tuple[int, bool]]] = {}
+    for i, cue in enumerate(cues):
+        if cue.start >= cue.end:
+            return cues
+        changes.setdefault(cue.start, []).append((i, True))
+        changes.setdefault(cue.end, []).append((i, False))
+    active: set[int] = set()
+    blocks = []
+    previous = None
+    for time in sorted(changes):
+        if previous is not None and active:
+            # The fixed-lane renderer never emits more than eight lanes.
+            if len(active) > 8 or len({heights[i] for i in active}) != len(active):
+                return cues
+            text = "\n".join(cues[i].text for i in sorted(active, key=heights.__getitem__))
+            blocks.append(SubtitleCue(index=len(blocks) + 1, start=previous, end=time, text=text))
+        for i, entering in changes[time]:
+            if entering:
+                active.add(i)
+            else:
+                active.discard(i)
+        previous = time
+    return blocks
+
+
+def _read_ass(path: Path, *, combine_lanes: bool = False) -> list[SubtitleCue]:
     cues: list[SubtitleCue] = []
+    heights: list[int] = []
     for line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
         if not line.startswith("Dialogue:"):
             continue
@@ -183,8 +211,14 @@ def _read_ass(path: Path) -> list[SubtitleCue]:
         parts = payload.split(",", 9)
         if len(parts) < 10:
             continue
+        if combine_lanes and parts[3] == "Base":
+            position = re.match(r"^\{\\pos\(960,(\d+)\)\}", parts[9])
+            if position:
+                heights.append(int(position[1]))
         text = _strip_ass_text(parts[9])
         cues.append(SubtitleCue(index=len(cues) + 1, start=_parse_ass_time(parts[1]), end=_parse_ass_time(parts[2]), text=text))
+    if heights and len(heights) == len(cues):
+        return _combine_fixed_lanes(cues, heights)
     return cues
 
 

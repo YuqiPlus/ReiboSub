@@ -68,6 +68,30 @@ def test_agent_reads_context_repairs_only_approved_cue_and_exports_new_version(i
     assert len([name for name in calls if name.startswith('proposal-check')])==1
 
 
+def test_approved_edit_survives_an_uncertain_neighbor(inputs):
+    source,zh,out=inputs
+    proposed=proposals()
+    proposed[1]['action']='uncertain'
+    checks=approvals()
+    checks['checks'][1]['verdict']='uncertain'
+    steps=iter([{'tool':'read_context','args':{'cue_ids':[2,3],'radius':1}},
+                {'tool':'propose','args':{'decisions':proposed}},checks])
+    result=TranslationReview(source,zh,[],[2,3],out,lambda *args:next(steps)).run()
+    assert result['changed_ids']==[2] and result['unresolved_ids']==[3]
+    assert Path(result['translated_srt']).read_bytes()==zh.read_bytes().replace('送给朋友'.encode(),'送给妈妈'.encode())
+
+
+def test_explicit_selection_is_final_and_not_a_free_text_clue(inputs):
+    source,zh,out=inputs
+    guidance=[{'cue_id':2,'preferred_zh':'这份送给妈妈'},{'cue_id':3,'clue':'同音词，别乱填'}]
+    result=TranslationReview(source,zh,[],[2,3],out,lambda *args:{'tool':'bogus'},user_guidance=guidance).run()
+    assert result['decisions'][0]['independent_review']['authority']=='user'
+    assert result['unresolved_ids']==[3] and result['changed_ids']==[2]
+    assert result['decisions'][1]['after']==result['decisions'][1]['before']
+    with pytest.raises(ValueError):
+        TranslationReview(source,zh,[],[2],out/'invalid',None,user_guidance=[{'cue_id':2,'preferred_zh':'删除该条'}])
+
+
 def test_existing_proposal_is_checked_and_exported_without_model_repeating_unavailable_propose(inputs):
     source,zh,out=inputs;planning=[]
     def llm(root,name,task,instruction,data):

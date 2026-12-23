@@ -97,7 +97,15 @@ def task_subtitle_links(task: dict, *, task_dir: Path, media_root: Path,
         manual=translation['completion_status']=='completed_manually'
         common.update(completion_status=translation['completion_status'],review_passed=False,
                       version_label=f'第 {generation} 轮 · '+('人工处理稿' if manual else '未核准草稿'),unresolved_cue_ids=translation.get('unresolved_cue_ids',[]))
+    if payload.get('segmented_experiment'):
+        common.update(experimental=True, version_label=common['version_label']+' · 分段实验')
     results = []
+    if done_translation:
+        for role in ('playback_ass', 'playback_srt'):
+            path = artifact([translation], (role,))
+            if path:
+                results.append({**common, 'path': str(path), 'role': role,
+                                'language': _language(payload.get('target_language'), 'zh')})
     for path, role, language in [(source, 'source', _language(payload.get('source_language'))),
                                   (target, 'translated', _language(payload.get('target_language'), 'zh')),
                                   (bcc, 'translated', _language(payload.get('target_language'), 'zh'))]:

@@ -8,6 +8,7 @@ from video_translate.utils.timecode import format_srt_time, parse_srt_time
 
 
 _TIME_LINE_RE = re.compile(r"(.+?)\s+-->\s+(.+)")
+LANE_FILLER = "\u3164"
 
 
 def write_srt(cues: list[SubtitleCue], path: Path) -> None:
@@ -40,6 +41,10 @@ def read_srt(path: Path) -> list[SubtitleCue]:
             continue
         index = len(cues) + 1
         text_lines = lines[time_line_index + 1 :]
+        # A reserved playback row is not transcription text. Preserve literal
+        # characters within a line and never discard a whole cue.
+        if len(text_lines) > 1:
+            text_lines = [s for s in text_lines if s.strip() != LANE_FILLER] or text_lines
         cues.append(
             SubtitleCue(
                 index=index,

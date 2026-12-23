@@ -33,6 +33,25 @@ def test_supported_uploads_and_format_conversion_are_separate_and_immutable(tmp_
     assert original.read_bytes() == content
 
 
+def test_fixed_ass_to_bcc_combines_visible_lines_without_overlap(tmp_path):
+    from video_translate.agent.stable_lanes import stable_ass
+    from video_translate.subtitle.convert import convert_subtitle_file
+
+    original = tmp_path / "fixed.ass"
+    # The dialogue starts first, but belongs below the caption.
+    original.write_text(stable_ass([SubtitleCue(index=i, start=a, end=b, text=t)
+        for i, (a, b, t) in enumerate([(0, 1, '你好'), (1, 2, '[脸红]\n你好'),
+                                       (2, 3, '[脸红]'), (4, 5, '再见')], 1)]))
+    assert len(read_subtitle_file(original)) == 3
+    info = toolbox.save_upload(tmp_path / "uploads", filename="fixed.ass", content=original.read_bytes())
+    _, directory = toolbox.load_upload(tmp_path / "uploads", info["upload_id"])
+    result = toolbox.run_mechanical(info, directory, tmp_path / "out", operation="convert", output_format="bcc")
+    bcc = convert_subtitle_file(original, output_format="bcc")
+    assert result['cue_count'] == 4 and Path(result['output_path']).read_bytes() == bcc.read_bytes()
+    assert [(c.start, c.end, c.text) for c in read_subtitle_file(bcc)] == [
+        (0, 1, '你好'), (1, 2, '[脸红]\n你好'), (2, 3, '[脸红]'), (4, 5, '再见')]
+
+
 def test_encoding_limits_validation_and_unique_ids(tmp_path):
     gb = SRT.encode("gb18030")
     with pytest.raises(ValueError, match="解码失败"):

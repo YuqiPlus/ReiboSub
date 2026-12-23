@@ -41,12 +41,15 @@ def chinese_line_endings(text):
     return '\n'.join(lines)
 
 
-def format_chinese_file(translated):
+def format_chinese_file(translated, *, source=None, review=None, audit=None):
+    from video_translate.agent.chinese_layout import reflow
     from video_translate.agent.translation_review import replace_only_cue_text
     path = Path(translated)
+    cues = read_srt(path)
+    layout = reflow(source, cues, review, audit if audit is not None else {}) if source else {}
     changes = {}
-    for cue in read_srt(path):
-        updated = chinese_line_endings(cue.text)
+    for cue in cues:
+        updated = chinese_line_endings(layout.get(cue.index, cue.text))
         if updated != cue.text:
             changes[cue.index] = updated
     if not changes:
@@ -55,3 +58,32 @@ def format_chinese_file(translated):
     with output.open('xb') as stream:
         stream.write(replace_only_cue_text(path.read_bytes(), changes))
     return str(output)
+
+
+def format_agent_translation(source, translated, root):
+    from scripts.asr_review_agent import llm_json
+
+    audit = {}
+    def review(prompt, batch):
+        return llm_json(root, f'zh-layout-{uuid4().hex[:10]}', 'asr_correction',
+                        prompt, {'candidates': batch})
+    result = format_chinese_file(translated, source=source, review=review, audit=audit)
+    if (source.get('pipeline') == 'hybrid23' and source.get('asr310_srt')
+            and source.get('media') and source.get('trace') and source.get('speech_timing')):
+        import json
+        from video_translate.hybrid23.editorial import delivery_review
+        from video_translate.agent.translation_review import replace_only_cue_text
+
+        protected = set(source.get('protected_ids', ())) | set(source.get('patched_ids', ()))
+        changes, audit['editorial'] = delivery_review(
+            json.loads(Path(source['trace']).read_bytes()), json.loads(Path(source['speech_timing']).read_bytes()),
+            source['media'], Path(root)/('editorial-'+uuid4().hex[:12]),
+            read_srt(Path(source['path'])), read_srt(Path(result)), protected,
+            traditional=target_language_code(source.get('target_language'))=='zh-hant')
+        if changes:
+            path = Path(result)
+            output = path.with_name(f'{path.stem}.roles_{uuid4().hex[:10]}.srt')
+            with output.open('xb') as stream:
+                stream.write(replace_only_cue_text(path.read_bytes(), changes))
+            result = str(output)
+    return result, audit

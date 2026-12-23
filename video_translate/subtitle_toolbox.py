@@ -124,7 +124,7 @@ def run_mechanical(info: dict, directory: Path, output_dir: Path, *, operation: 
     if operation == "convert":
         fmt = normalize_subtitle_format(output_format)
         out = output_dir / f"{stem}.converted.{fmt}"
-        cues = read_subtitle_file(source)
+        cues = read_subtitle_file(source, for_bcc=fmt == "bcc")
         write_subtitle_file(cues, out, fmt)
     elif operation == "script":
         script = normalize_chinese_script(script)

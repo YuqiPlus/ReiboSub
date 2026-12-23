@@ -80,11 +80,18 @@ def replace_only_cue_text(data: bytes, replacements: dict[int, str]) -> bytes:
     return data
 
 
+MEDIA_NOTE = '''
+source_evidence按cue_id对应每条。frame_readings是视觉模型未见OCR或译文时独立抄录的原帧文字。
+画面配字以帧内原字为主，逐渐展开时注意后帧。不把OCR乱码当专名；若读数与场景、上下文相互印证，
+可以纠正基于误识别的译文，理由注明帧内读数，evidence仍须引用原始底稿。对白结合局部ASR，切勿借用邻句。
+对已批准或用户已确认的id不再提案。只处理eligible_ids；核查完全部候选后无需重提不确定项。'''
+
+
 class TranslationReview:
     def __init__(self,source,translated,issues,target_ids,output_dir,llm_json,glossary_path=None,user_guidance=None,target_language='zh',source_evidence=None,*,screen_cue_ids=(),chinese_style=False):
         from video_translate.translation_languages import target_language_code
         self.target_language=target_language_code(target_language)
-        self.chinese_style=chinese_style and self.target_language=='zh'
+        self.chinese_style=chinese_style and self.target_language in {'zh','zh-hant'}
         self.source=Path(source).resolve();self.translated=Path(translated).resolve()
         self.root=Path(output_dir).resolve()
         if self.root.exists():raise FileExistsError('局部复核必须使用新目录，不能覆盖已有结果')
@@ -110,6 +117,21 @@ class TranslationReview:
         self.glossary=load_glossary(self.glossary_path)
         self.glossary_context=self.glossary.to_reviewed_context([self.by_id[i]['source'] for i in target_ids])
         self.views={};self.observed={};self.proposals={};self.reviews={};self.review_history={};self.counts={};self.events=[];self.feedback=''
+        # Only the UI's explicit "确认采用" path sets preferred_zh. Free-form
+        # clues remain context for the model, never text to write directly.
+        from video_translate.agent.subtitle_questions import ACTION_LABELS
+        for row in self.user_guidance:
+            text=row.get('preferred_zh')
+            if not text:continue
+            if not isinstance(text,str) or text.strip() in ACTION_LABELS:raise ValueError('不能把操作标签用作字幕')
+            cue_id=row['cue_id'];key=str(cue_id);original=self.by_id[cue_id]
+            replace_only_cue_text(self.original,{cue_id:text})
+            reason='用户明确确认采用这条译文，非模型推断。'
+            evidence=[{'id':cue_id,'quote':original['source']}]
+            keep=text==original['zh']
+            self.proposals[key]={'id':cue_id,'action':'keep' if keep else 'revise','replacement':None if keep else text,
+                                 'reason_zh':reason,'evidence':evidence}
+            self.reviews[key]={'id':cue_id,'verdict':'approve','authority':'user','reason_zh':reason,'evidence':evidence}
         self.save()
 
     def assert_inputs(self):
@@ -142,7 +164,7 @@ class TranslationReview:
         if remaining:tools.append({'name':'propose','args':{'decisions':'待处理id的判断列表（格式见提示词）'},'eligible_ids':remaining})
         pending=[i for i in self.proposals if i not in self.reviews]
         if pending:tools.append({'name':'check','args':{}})
-        retryable=any(self.reviews.get(str(i),{}).get('verdict') in {'reject','uncertain'} and self.counts.get(f'proposal_{i}',0)<2 for i in self.targets)
+        retryable=any(self.reviews.get(str(i),{}).get('verdict')=='reject' and self.counts.get(f'proposal_{i}',0)<2 for i in self.targets)
         if all(str(i) in self.reviews for i in self.targets) and not retryable:tools.append({'name':'finish','args':{}})
         return tools
 
@@ -191,8 +213,9 @@ class TranslationReview:
                         text=format_screen_translation(text)
                         row={**row,'replacement':text}
                     if isinstance(text,str) and self.chinese_style:
+                        from video_translate.agent.chinese_layout import captions_first
                         from video_translate.agent.subtitle_style import chinese_line_endings
-                        text=chinese_line_endings(text)
+                        text=captions_first(self.by_id[cue_id]['source'],chinese_line_endings(text))
                         row={**row,'replacement':text}
                     if not isinstance(text,str) or text==self.by_id[cue_id]['zh']:raise ValueError('revise必须有具体的最小改动')
                     entries=[*self.glossary.entries,*([self.glossary.program] if self.glossary.program else [])]
@@ -217,7 +240,7 @@ class TranslationReview:
                   'field_note':'zh为历史字段名，存放指定目标语言译文，不意味着中文。'}
             feedback=None
             for retry in range(2):
-                result=self.llm(self.root,f'proposal-check-{self.counts.get("check",0)}-{retry}','asr_correction',CHECK_PROMPT,
+                result=self.llm(self.root,f'proposal-check-{self.counts.get("check",0)}-{retry}','asr_correction',CHECK_PROMPT+MEDIA_NOTE,
                     {**data,**({'previous_response':feedback,'format_error':'严格覆盖提案id，并提供原样引用，不要改写提案。'} if retry else {})})
                 try:
                     rows=result.get('checks') if isinstance(result,dict) else None
@@ -272,7 +295,30 @@ class TranslationReview:
             'all_other_text_unchanged':True,'original_inputs_unchanged':True,**self.hashes,'output_sha256':sha(output)}
         self.assert_inputs();write_json_atomic(self.root/'result.json',result);return result
 
+    def preserve_reviewed(self,reason):
+        """Never promote an unchecked edit or lose another cue's approval."""
+        self.events.append({'tool':'finish','status':'partial','reason':reason})
+        for cue_id in self.targets:
+            key=str(cue_id)
+            if key in self.reviews:continue
+            self.proposals.setdefault(key,{'id':cue_id,'action':'uncertain','replacement':None,
+                                           'reason_zh':reason,'evidence':[]})
+            self.reviews[key]={'id':cue_id,'verdict':'uncertain','reason_zh':reason,'evidence':[]}
+        self.save()
+        return self.export()
+
     def run(self):
+        from video_translate.jobs.models import JobCancelled
+        try:
+            return self._run()
+        except JobCancelled:
+            raise
+        except (TimeoutError,RuntimeError) as exc:
+            if not self.reviews or (self.root/f'{self.target_language}.local_review.v1.srt').exists():raise
+            self.assert_inputs()
+            return self.preserve_reviewed(f'局部复核中断（{type(exc).__name__}），未通过的条目未改写。')
+
+    def _run(self):
         for step in range(1,17):
             tools=self.available();names={t['name'] for t in tools}
             # Once a proposal exists, its independent check is mandatory. A
@@ -282,14 +328,17 @@ class TranslationReview:
             elif 'finish' in names:
                 call={'tool':'finish','args':{},'reason':'所有目标已有独立复核，导出通过的局部修改并保留未确认条目。'}
             else:
-                call=self.llm(self.root,f'local-decision-{step}','asr_correction',PROMPT,{
-                'target_language':self.target_language,'target_ids':self.targets,'targets':[self.by_id[i] for i in self.targets],'prior_hypotheses':self.issues,
+                remaining=[i for i in self.targets if self.reviews.get(str(i),{}).get('verdict')!='approve']
+                call=self.llm(self.root,f'local-decision-{step}','asr_correction',PROMPT+MEDIA_NOTE,{
+                'target_language':self.target_language,'target_ids':remaining,'targets':[self.by_id[i] for i in remaining],'prior_hypotheses':self.issues,
                 'context_views':self.views,
                 'reviewed_glossary':self.glossary_context,'user_guidance':self.user_guidance,
                 'source_evidence':self.source_evidence,
                 'available_tools':tools,'proposals':self.proposals,'reviews':self.reviews,
                 'recent_tools':self.events[-8:],'feedback':self.feedback,'remaining_steps':17-step})
             try:
+                if isinstance(call,dict) and call.get('tool')=='finish' and all(str(i) in self.reviews for i in self.targets):
+                    return self.execute('finish',{})
                 if not isinstance(call,dict) or call.get('tool') not in {t['name'] for t in self.available()}:raise ValueError('局部复核工具不可用')
                 tool=call['tool'];self.counts[tool]=self.counts.get(tool,0)+1
                 result=self.execute(tool,call.get('args',{}))
@@ -299,6 +348,7 @@ class TranslationReview:
             except ValueError as exc:
                 self.feedback=str(exc);self.events.append({'tool':call.get('tool') if isinstance(call,dict) else '', 'status':'rejected','reason':str(exc)})
                 self.save()
+        if self.reviews:return self.preserve_reviewed('本轮复核达到上限；仅保留已通过的修改，其余保持原译。')
         raise RuntimeError('局部复核已达到工具调用上限；未重翻整片，输入与复核记录已保存')
 
 
