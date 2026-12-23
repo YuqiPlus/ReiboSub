@@ -1,8 +1,25 @@
 <template>
-  <section class="panel subtitle-editor editor-studio">
+  <section class="panel subtitle-editor editor-studio aegi-editor" @keydown="onWorkspaceKey">
     <header class="studio-page-head">
-      <div><span class="studio-kicker">字幕精修</span><h2>{{ cues.length ? fileLabel(subtitlePath) : '把字幕打磨得更好' }}</h2><p>{{ cues.length ? `${cues.length} 条字幕 · 选择一条，边听边改。` : '打开字幕和配套视频，从一条开始。' }}</p></div>
-      <div class="toolbar editor-save-actions"><span class="editor-save-state" :class="{ dirty }" role="status">{{ dirty ? '有未保存修改' : cues.length ? '已保存' : '' }}</span><button class="secondary" type="button" :disabled="loading || !canUndo" :title="`撤回最近修改（${undoCount} 步可撤回）`" @click="$emit('undo')">↶ 撤回</button><button :disabled="loading || !saveReady || !cues.length" @click="$emit('save-subtitle-as')">另存副本</button><details class="editor-save-more"><summary aria-label="更多保存选项">•••</summary><button class="secondary" :disabled="loading || !saveReady || !cues.length" @click="$emit('save-subtitle')">覆盖原字幕</button></details></div>
+      <div><span class="studio-kicker">字幕精修</span><h2 :title="subtitlePath">{{ saveReady || cues.length ? fileLabel(subtitlePath) : '字幕工作台' }}</h2><p>{{ cues.length ? `${cues.length} 条 · 选中一行即可编辑` : '打开字幕和配套视频，从一条开始。' }}</p></div>
+      <div class="toolbar editor-save-actions">
+        <span class="editor-save-state" :class="{ dirty }" role="status">{{ dirty ? '有未保存修改' : cues.length ? '已保存' : '' }}</span>
+        <button class="secondary" type="button" :disabled="loading || !canUndo" aria-keyshortcuts="Control+Z Meta+Z"
+          :title="`撤回最近修改（${undoCount} 步可撤回；输入框外：Ctrl / ⌘ + Z）`" @click="$emit('undo')">↶ 撤回</button>
+        <button :disabled="loading || !saveReady || !cues.length" title="另存副本：Ctrl / ⌘ + S" aria-keyshortcuts="Control+S Meta+S"
+          @click="$emit('save-subtitle-as')">另存副本</button>
+        <details class="editor-save-more"><summary aria-label="更多保存选项">•••</summary><button class="secondary" :disabled="loading || !saveReady || !cues.length" @click="$emit('save-subtitle')">覆盖原字幕</button></details>
+        <details class="aegi-shortcuts" @keydown.esc="closeShortcuts">
+          <summary>快捷键</summary>
+          <section class="aegi-shortcuts-panel" aria-label="字幕精修快捷键">
+            <div v-for="group in shortcutGroups" :key="group.label">
+              <h3>{{ group.label }}</h3>
+              <dl><div v-for="[keys, description] in group.items" :key="keys"><dt><kbd>{{ keys }}</kbd></dt><dd>{{ description }}</dd></div></dl>
+            </div>
+            <p><kbd>Esc</kbd> 收起 · Mac 可用 <kbd>⌘</kbd> 代替 <kbd>Ctrl</kbd></p>
+          </section>
+        </details>
+      </div>
     </header>
 
     <details class="editor-file-details studio-disclosure" :open="!saveReady">
@@ -12,16 +29,86 @@
     </details>
     <p v-if="status && !status.startsWith('已加载') && !status.startsWith('已保存')" class="editor-feedback" :class="statusClass" role="status">{{ status }}</p>
 
-    <div v-if="!cues.length" class="studio-empty"><AppIcon name="edit" :size="32" /><h3>还没有打开字幕</h3><p>可从素材库进入精修，或在上方加载 SRT 文件。</p><button class="secondary" @click="$emit('open-assets')">去素材库选择</button></div>
-    <div v-else class="editor-workbench">
-      <aside class="editor-preview-column" aria-label="视频与校对工具">
+    <div v-if="!saveReady && !cues.length" class="studio-empty"><AppIcon name="edit" :size="32" /><h3>还没有打开字幕</h3><p>可从素材库进入精修，或在上方加载 SRT 文件。</p><button class="secondary" @click="$emit('open-assets')">去素材库选择</button></div>
+    <div v-else class="aegi-workbench">
+      <div class="aegi-editor-deck">
+      <section class="aegi-preview" aria-label="视频预览">
+        <div class="aegi-pane-heading"><strong>视频预览</strong><label v-if="videoUrl"><input v-model="autoSeek" type="checkbox" />点行时定位</label></div>
         <div v-if="videoUrl" class="subtitle-video-stage">
           <video :key="videoUrl" ref="videoRef" :src="videoUrl" controls playsinline preload="metadata" @loadedmetadata="onVideoLoaded" @durationchange="onVideoLoaded" @timeupdate="onVideoTimeUpdate" @seeking="onVideoSeeking" @seeked="onVideoTimeUpdate" @emptied="resetVideoState" @error="onVideoError"></video>
-          <div v-if="previewSubtitleVisible" class="subtitle-video-overlay" aria-live="polite"><span>{{ previewCue?.text }}</span></div>
+          <div v-if="videoOverlayText" class="subtitle-video-overlay"><span>{{ videoOverlayText }}</span></div>
         </div>
         <div v-else class="editor-no-video"><AppIcon name="video" :size="28" /><p>添加配套视频，即可试听和校准时间。</p><button class="secondary mini" @click="openVideoFile">添加视频路径</button></div>
-        <div class="editor-player-toolbar"><span>{{ currentTimeLabel }}<template v-if="durationLabel"> / {{ durationLabel }}</template></span><button class="secondary mini" type="button" :disabled="!videoReady" @click="addCueAtCurrentTime"><AppIcon name="plus" :size="14" />此刻新增字幕</button></div>
+        <div class="editor-player-toolbar"><button class="mini subtitle-play-button" type="button" :disabled="!videoReady || !activeCue" title="字幕表按空格，或在文字框按 Alt + Enter" aria-keyshortcuts="Alt+Enter" @click="playCue(activeCue)"><AppIcon name="play" :size="13" />播放本条</button><span>{{ currentTimeLabel }}<template v-if="durationLabel"> / {{ durationLabel }}</template></span></div>
         <p v-if="videoError || previewError" class="status bad" role="alert">{{ videoError || previewError }}</p>
+      </section>
+
+      <section class="aegi-compose" aria-label="当前字幕编辑">
+        <SubtitleTimingLane :media-path="videoPath" :cue="activeCue" :duration="videoDuration" :current-time="currentTime" :disabled="loading || !videoReady" @seek="seekVideo" @set-boundary="setWaveformBoundary" />
+        <div v-if="activeCue" :key="activeCue.uid" class="aegi-current-cue">
+          <div class="aegi-pane-heading"><strong>第 {{ activeCueIndex + 1 }} 条</strong><span class="aegi-duration">时长 {{ durationFor(activeCue) }}</span></div>
+          <div class="aegi-time-editor">
+            <div v-for="field in timeFields" :key="field.key" class="aegi-time-field">
+              <label :for="field.key">{{ field.label }}</label>
+              <div><input :id="field.key" :value="activeCue[field.key]" :disabled="loading" spellcheck="false" :aria-label="field.label + '时间'"
+                @focus="beginField(activeCue.uid, field.key)" @input="updateField(activeCue.uid, field.key, $event.target.value)" @blur="endField(activeCue.uid, field.key)" />
+              <button class="secondary mini" type="button" :disabled="!videoReady || loading" :title="`将播放头设为${field.label}时间；字幕表中快捷键 ${field.boundary === 'start' ? '[' : ']'}`"
+                @click="setCueBoundary(activeCue.uid, field.boundary)">取当前帧</button></div>
+            </div>
+          </div>
+          <label class="sr-only" for="activeSubtitleCueText">当前字幕文字</label>
+          <textarea id="activeSubtitleCueText" ref="textRef" rows="3" :data-subtitle-textarea="activeCue.uid" :value="activeCue.text" :disabled="loading"
+            @focus="beginField(activeCue.uid, 'text')" @input="updateField(activeCue.uid, 'text', $event.target.value)" @blur="endField(activeCue.uid, 'text')" @keydown="onTextKey" />
+          <div class="aegi-cue-actions">
+            <button class="secondary mini" type="button" :disabled="loading || activeCueIndex <= 0" @click="selectAdjacent(-1, { focusEditor: true })">上一条</button>
+            <button type="button" class="mini" :disabled="loading || activeCueIndex >= cues.length - 1" title="文字编辑时按 Enter 切到下一条" @click="commitCue(true)">下一条 <kbd>Enter</kbd></button>
+            <span class="aegi-inline-keys"><span><kbd>Ctrl+Enter</kbd> 留在本条</span><span><kbd>Shift+Enter</kbd> 换行</span></span>
+          </div>
+          <details class="cue-timing-tools"><summary>校时微调与行操作</summary>
+            <div v-for="field in timeFields" :key="field.key" class="cue-nudge-row">
+              <span>{{ field.label }}</span>
+              <button class="secondary mini" type="button" :disabled="loading" :aria-label="`${field.label}时间提前 0.1 秒`" @click="$emit('nudge-cue', activeCue.uid, field.boundary, -0.1)">−0.1s</button>
+              <button class="secondary mini" type="button" :disabled="loading" :aria-label="`${field.label}时间延后 0.1 秒`" @click="$emit('nudge-cue', activeCue.uid, field.boundary, 0.1)">＋0.1s</button>
+              <button class="ghost mini" type="button" :disabled="loading || (field.boundary === 'start' ? activeCueIndex === 0 : activeCueIndex === cues.length - 1)"
+                @click="$emit('snap-cue', activeCue.uid, field.boundary, field.boundary === 'start' ? 'prev' : 'next')">{{ field.boundary === 'start' ? '接上条' : '接下条' }}</button>
+            </div>
+            <div class="toolbar cue-structure-actions">
+              <button class="secondary mini" :disabled="loading" @click="$emit('insert-cue', activeCue.uid, 'before')">前面新增</button>
+              <button class="ghost mini" :disabled="loading || activeCueIndex === 0" @click="$emit('merge-prev', activeCue.uid)">合并到上一条</button>
+              <button class="ghost mini" :disabled="loading || activeCueIndex === cues.length - 1" @click="$emit('merge-next', activeCue.uid)">合并下一条</button>
+              <button class="ghost mini" :disabled="loading" @click="$emit('strip-breaks', activeCue.uid)">去除换行</button>
+              <button class="danger secondary mini" :disabled="loading" @click="$emit('delete-cue', activeCue.uid)">删除本条</button>
+            </div>
+          </details>
+        </div>
+        <p v-else class="aegi-audio-placeholder">从下方新增或选择一条字幕。</p>
+      </section>
+      </div>
+
+      <section class="aegi-grid-panel" aria-label="字幕表">
+        <div class="editor-list-toolbar aegi-grid-toolbar"><div class="aegi-grid-title"><strong>字幕表</strong><span>{{ visibleCues.length }} / {{ cues.length }}</span></div>
+          <span class="aegi-grid-keys" title="选中表格中的一行后使用"><kbd>↑</kbd><kbd>↓</kbd> 选条 · <kbd>空格</kbd> 播放 · <kbd>[</kbd><kbd>]</kbd> 定起止</span>
+          <label class="studio-search"><AppIcon name="search" :size="17" /><input ref="cueSearchRef" v-model="cueQuery" type="search" aria-label="查找字幕" title="字幕表中按 / 查找" placeholder="查找字幕、编号或时间" /></label>
+          <div class="toolbar"><button type="button" class="secondary mini" :disabled="loading || !videoReady" @click="addCueAtCurrentTime">此刻新增</button><button type="button" class="secondary mini" :disabled="loading" title="字幕表中按 Insert 后插，Alt + Insert 前插" @click="insertAfterSelection">后面新增</button></div>
+        </div>
+        <div v-if="!visibleCues.length" class="aegi-table-empty"><span>{{ cueQuery ? '没有匹配的字幕' : '没有字幕条目' }}</span><button v-if="cueQuery" type="button" class="ghost mini" @click="cueQuery = ''">清除搜索</button></div>
+        <div v-else ref="tableViewport" class="aegi-grid-scroll">
+          <table role="grid" aria-label="字幕条目，上下键选中，回车编辑" class="aegi-grid">
+            <colgroup><col class="aegi-col-number" /><col class="aegi-col-time" /><col class="aegi-col-time" /><col class="aegi-col-duration" /><col /></colgroup>
+            <thead><tr><th scope="col">#</th><th scope="col">开始</th><th scope="col">结束</th><th scope="col">时长</th><th scope="col">字幕正文</th></tr></thead>
+            <tbody>
+              <tr v-for="{ cue, index } in visibleCues" :key="cue.uid" :data-subtitle-cue="cue.uid"
+                :class="{ selected: activeCueUid === cue.uid, focused: focusedCueUid === cue.uid, playing: currentCue?.uid === cue.uid }"
+                :tabindex="keyboardRowUid === cue.uid ? 0 : -1" :aria-selected="activeCueUid === cue.uid"
+                @click="selectCue(cue.uid, { focusGrid: true })" @dblclick="selectCue(cue.uid, { focusEditor: true })" @keydown="onRowKey($event, cue.uid)">
+                <th scope="row">{{ index + 1 }}</th><td>{{ cue.start_time }}</td><td>{{ cue.end_time }}</td><td>{{ durationFor(cue) }}</td>
+                <td class="aegi-grid-text" :title="cue.text">{{ gridText(cue.text) }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
     <details class="editor-batch studio-disclosure">
       <summary class="section-title">
         <b>检查与批量清理</b>
@@ -127,23 +214,6 @@
 
     </details>
 
-      </aside>
-      <div class="editor-cues-column">
-        <div class="editor-list-toolbar"><label class="studio-search"><AppIcon name="search" :size="17" /><input v-model="cueQuery" type="search" aria-label="查找字幕" placeholder="查找文字、编号或时间" /></label><div class="toolbar"><button class="icon-button" type="button" aria-label="上一条字幕" :disabled="activeCueIndex <= 0" @click="selectAdjacent(-1)">↑</button><button class="icon-button" type="button" aria-label="下一条字幕" :disabled="activeCueIndex < 0 || activeCueIndex >= cues.length - 1" @click="selectAdjacent(1)">↓</button></div></div>
-        <div v-if="!visibleCues.length" class="studio-empty"><p>没有匹配的字幕</p><button class="secondary mini" @click="cueQuery = ''">清除搜索</button></div>
-        <div class="subtitle-edit-list">
-          <article v-for="{ cue, index } in visibleCues" :key="cue.uid" class="subtitle-edit-item" :class="{ selected: activeCueUid === cue.uid, focused: focusedCueUid === cue.uid, playing: previewCueUid === cue.uid }" :data-subtitle-cue="cue.uid">
-            <button class="cue-summary" type="button" :aria-expanded="activeCueUid === cue.uid" :aria-label="`选择第 ${index + 1} 条字幕`" @click="activeCueUid = cue.uid"><span class="cue-number">{{ index + 1 }}</span><span class="cue-summary-copy"><span class="cue-summary-text">{{ cue.text || '（空字幕，待填写）' }}</span><span v-if="activeCueUid !== cue.uid" class="cue-summary-time">{{ cue.start_time }} — {{ cue.end_time }}</span><span v-else class="cue-summary-time">正在编辑</span></span><AppIcon name="chevron" :size="15" /></button>
-            <div v-if="activeCueUid === cue.uid" class="cue-editor">
-              <label class="sr-only" :for="`cue-text-${cue.uid}`">第 {{ index + 1 }} 条字幕文字</label>
-              <textarea :id="`cue-text-${cue.uid}`" rows="3" :data-subtitle-textarea="cue.uid" :value="cue.text" @focus="$emit('begin-cue-edit', { uid: cue.uid, field: 'text' })" @input="$emit('update-cue', { uid: cue.uid, patch: { text: $event.target.value } })" @blur="$emit('end-cue-edit', { uid: cue.uid, field: 'text' })" />
-              <div class="cue-main-controls"><button class="mini subtitle-play-button" type="button" :disabled="!videoReady" @click="playCue(cue)"><AppIcon name="play" :size="13" />{{ previewCueUid === cue.uid ? '重新播放' : '播放本条' }}</button><button class="secondary mini" @click="$emit('insert-cue', cue.uid, 'after')"><AppIcon name="plus" :size="13" />后面新增</button><span class="cue-edit-hint">修改后需保存</span></div>
-              <div class="cue-time-fields"><label>开始<input :value="cue.start_time" :aria-label="`第 ${index + 1} 条开始时间`" @focus="$emit('begin-cue-edit', { uid: cue.uid, field: 'start_time' })" @input="$emit('update-cue', { uid: cue.uid, patch: { start_time: $event.target.value } })" @blur="$emit('end-cue-edit', { uid: cue.uid, field: 'start_time' })" /></label><span>→</span><label>结束<input :value="cue.end_time" :aria-label="`第 ${index + 1} 条结束时间`" @focus="$emit('begin-cue-edit', { uid: cue.uid, field: 'end_time' })" @input="$emit('update-cue', { uid: cue.uid, patch: { end_time: $event.target.value } })" @blur="$emit('end-cue-edit', { uid: cue.uid, field: 'end_time' })" /></label></div>
-              <details class="cue-timing-tools"><summary>精调时间与更多操作</summary><div class="cue-nudge-row"><span>开始</span><button class="secondary mini" aria-label="开始时间提前 0.1 秒" @click="$emit('nudge-cue', cue.uid, 'start', -0.1)">−0.1s</button><button class="secondary mini" aria-label="开始时间延后 0.1 秒" @click="$emit('nudge-cue', cue.uid, 'start', 0.1)">＋0.1s</button><button class="ghost mini" :disabled="!videoReady" @click="setCueBoundary(cue.uid, 'start')">用当前时间</button><button class="ghost mini" :disabled="index === 0" @click="$emit('snap-cue', cue.uid, 'start', 'prev')">接上条</button></div><div class="cue-nudge-row"><span>结束</span><button class="secondary mini" aria-label="结束时间提前 0.1 秒" @click="$emit('nudge-cue', cue.uid, 'end', -0.1)">−0.1s</button><button class="secondary mini" aria-label="结束时间延后 0.1 秒" @click="$emit('nudge-cue', cue.uid, 'end', 0.1)">＋0.1s</button><button class="ghost mini" :disabled="!videoReady" @click="setCueBoundary(cue.uid, 'end')">用当前时间</button><button class="ghost mini" :disabled="index === cues.length - 1" @click="$emit('snap-cue', cue.uid, 'end', 'next')">接下条</button></div><div class="toolbar cue-structure-actions"><button class="secondary mini" @click="$emit('insert-cue', cue.uid, 'before')">前面新增</button><button class="ghost mini" :disabled="index === 0" @click="$emit('merge-prev', cue.uid)">合并到上一条</button><button class="ghost mini" :disabled="index === cues.length - 1" @click="$emit('merge-next', cue.uid)">合并下一条</button><button class="ghost mini" @click="$emit('strip-breaks', cue.uid)">去除换行</button><button class="danger secondary mini" @click="$emit('delete-cue', cue.uid)">删除本条</button></div></details>
-            </div>
-          </article>
-        </div>
-      </div>
     </div>
   </section>
 </template>
@@ -152,7 +222,9 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { buildSubtitleCuePreview, formatSrtTime, getSubtitlePreviewState } from '../subtitleEditorTools.js'
 import AppIcon from './AppIcon.vue'
+import SubtitleTimingLane from './SubtitleTimingLane.vue'
 import { fileLabel, visibleSubtitleRows } from '../studioTools.js'
+import { subtitleAltIntent, subtitleBounds, subtitleEditIntent, subtitleGridIntent } from '../subtitleWorkspace.js'
 
 const props = defineProps({
   subtitlePath: { type: String, default: '' },
@@ -208,13 +280,43 @@ const emit = defineEmits([
 const activeCueUid = ref(props.cues[0]?.uid || '')
 const cueQuery = ref('')
 const matchingUids = ref(new Set())
+const tableViewport = ref(null)
+const textRef = ref(null)
+const cueSearchRef = ref(null)
+const autoSeek = ref(true)
+const timeFields = [
+  { key: 'start_time', label: '开始', boundary: 'start' },
+  { key: 'end_time', label: '结束', boundary: 'end' },
+]
+const shortcutGroups = [
+  { label: '文字编辑', items: [['Enter', '切到下一条'], ['Ctrl + Enter', '结束本次编辑，留在本条'], ['Shift + Enter', '插入换行']] },
+  { label: '文字框或字幕表', items: [['Alt + ↑ / ↓', '切换上一条 / 下一条'], ['Alt + Enter', '播放本条']] },
+  { label: '字幕表（先选中一行）', items: [
+    ['↑ / ↓', '选择上一条 / 下一条'], ['Home / End', '选择第一条 / 最后一条'], ['Enter', '进入当前条文字框'], ['空格', '播放本条'],
+    ['← / →', '移动播放头 0.1 秒'], ['Shift + ← / →', '移动播放头 0.01 秒'], ['[ / ]', '用播放头设置开始 / 结束时间'],
+    ['Insert / Alt + Insert', '后插 / 前插一条'], ['Delete', '删除本条（可撤回）'], ['/', '查找字幕'],
+  ] },
+  { label: '波形（焦点在起止边界）', items: [['← / →', '提前 / 延后 0.1 秒'], ['Shift + ← / →', '提前 / 延后 0.01 秒']] },
+  { label: '工作台', items: [['Ctrl + S', '另存副本'], ['Ctrl + Z', '撤回最近操作（输入框外）']] },
+]
+function closeShortcuts(event) {
+  const details = event.currentTarget
+  if (details.open) {
+    event.stopPropagation()
+    event.preventDefault()
+    details.open = false
+    details.querySelector('summary')?.focus()
+  }
+}
 const activeCueIndex = computed(() => props.cues.findIndex(cue => cue.uid === activeCueUid.value))
+const activeCue = computed(() => props.cues[activeCueIndex.value] || null)
 // Keep search membership stable while the user types in an editor, so an edit
 // cannot remove its own focused textarea from the page.
 watch([cueQuery, () => props.cues.map(cue => cue.uid).join('|')], () => {
   matchingUids.value = new Set(visibleSubtitleRows(props.cues, cueQuery.value).map(row => row.cue.uid))
 }, { immediate: true })
 const visibleCues = computed(() => props.cues.map((cue, index) => ({ cue, index })).filter(row => matchingUids.value.has(row.cue.uid)))
+const keyboardRowUid = computed(() => matchingUids.value.has(activeCueUid.value) ? activeCueUid.value : visibleCues.value[0]?.cue.uid)
 watch(() => props.cues, (cues, previous = []) => {
   if (!cues.some(cue => cue.uid === activeCueUid.value)) {
     const previousIndex = previous.findIndex(cue => cue.uid === activeCueUid.value)
@@ -226,13 +328,127 @@ watch(() => props.focusedCueUid, uid => {
   if (!matchingUids.value.has(uid)) cueQuery.value = ''
   activeCueUid.value = uid
 }, { immediate: true })
-async function selectAdjacent(delta) {
+function cueRow(uid) {
+  if (!tableViewport.value || typeof CSS === 'undefined') return null
+  return tableViewport.value.querySelector(`[data-subtitle-cue="${CSS.escape(uid)}"]`)
+}
+function scrollCueRow(row) {
+  const viewport = tableViewport.value
+  if (!viewport || !row) return
+  const view = viewport.getBoundingClientRect()
+  const rect = row.getBoundingClientRect()
+  const top = view.top + (viewport.querySelector('thead')?.offsetHeight || 0)
+  if (rect.top < top) viewport.scrollTop -= top - rect.top
+  else if (rect.bottom > view.bottom) viewport.scrollTop += rect.bottom - view.bottom
+}
+async function selectCue(uid, { focusGrid = false, focusEditor = false, seek = true } = {}) {
+  const cue = props.cues.find(c => c.uid === uid)
+  if (!cue || props.loading) return
+  if (!matchingUids.value.has(uid)) cueQuery.value = ''
+  if (seek && autoSeek.value) {
+    const timing = subtitleBounds(cue)
+    if (timing) seekVideo(timing.start)
+  }
+  activeCueUid.value = uid
+  await nextTick()
+  const row = cueRow(uid)
+  scrollCueRow(row)
+  if (focusGrid) row?.focus({ preventScroll: true })
+  if (focusEditor) textRef.value?.focus({ preventScroll: true })
+}
+async function selectAdjacent(delta, options) {
   const cue = props.cues[activeCueIndex.value + delta]
   if (!cue) return
-  if (!matchingUids.value.has(cue.uid)) cueQuery.value = ''
-  activeCueUid.value = cue.uid
-  await nextTick()
-  document.querySelector(`[data-subtitle-cue="${CSS.escape(cue.uid)}"]`)?.scrollIntoView({ block: 'nearest' })
+  await selectCue(cue.uid, options)
+}
+async function onRowKey(event, uid) {
+  if (props.loading) return
+  const intent = subtitleGridIntent(event)
+  if (!intent) return
+  const rows = visibleCues.value
+  const index = rows.findIndex(row => row.cue.uid === uid)
+  if (index < 0 || (['play', 'seek', 'boundary'].includes(intent.action) && !videoReady.value)) return
+  event.preventDefault()
+  if (['move', 'first', 'last'].includes(intent.action)) {
+    const i = intent.action === 'first' ? 0 : intent.action === 'last' ? rows.length - 1 : index + intent.delta
+    if (rows[i]) await selectCue(rows[i].cue.uid, { focusGrid: true })
+  } else if (intent.action === 'edit') {
+    await selectCue(uid, { focusEditor: true, seek: false })
+  } else if (intent.action === 'play') {
+    playCue(rows[index].cue)
+  } else if (intent.action === 'seek') {
+    seekVideo(playerTime() + intent.delta)
+  } else if (intent.action === 'boundary') {
+    setCueBoundary(uid, intent.edge)
+  } else if (intent.action === 'insert') {
+    emit('insert-cue', uid, intent.direction)
+  } else if (intent.action === 'delete') {
+    emit('delete-cue', uid)
+    await nextTick()
+    if (activeCueUid.value) await selectCue(activeCueUid.value, { focusGrid: true, seek: false })
+  } else if (intent.action === 'search') {
+    cueSearchRef.value?.focus()
+    cueSearchRef.value?.select()
+  }
+}
+function beginField(uid, field) {
+  emit('begin-cue-edit', { uid, field })
+}
+function endField(uid, field) {
+  emit('end-cue-edit', { uid, field })
+}
+function updateField(uid, field, value) {
+  emit('update-cue', { uid, patch: { [field]: value } })
+}
+function commitCue(advance) {
+  if (!activeCue.value || props.loading) return
+  const uid = activeCueUid.value
+  endField(uid, 'text')
+  if (advance && activeCueIndex.value < props.cues.length - 1) {
+    selectAdjacent(1, { focusEditor: true })
+  } else {
+    textRef.value?.focus({ preventScroll: true })
+    beginField(uid, 'text')
+  }
+}
+function onTextKey(event) {
+  const action = subtitleEditIntent(event)
+  if (!action) return
+  event.preventDefault()
+  commitCue(action === 'next')
+}
+function onWorkspaceKey(event) {
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || props.loading) return
+  const alt = subtitleAltIntent(event)
+  if (alt) {
+    const fromText = event.target === textRef.value
+    const fromGrid = Boolean(event.target?.closest?.('tr[data-subtitle-cue]'))
+    if (!activeCue.value || (!fromText && !fromGrid)) return
+    if (alt.action === 'adjacent') {
+      event.preventDefault()
+      selectAdjacent(alt.delta, { focusEditor: fromText, focusGrid: fromGrid })
+    } else if (videoReady.value) {
+      event.preventDefault()
+      playCue(activeCue.value)
+    }
+    return
+  }
+  if (event.altKey || !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 's') return
+  if (!props.loading && props.saveReady && props.cues.length) {
+    event.preventDefault()
+    emit('save-subtitle-as')
+  }
+}
+function insertAfterSelection() {
+  if (activeCue.value) emit('insert-cue', activeCueUid.value, 'after')
+  else emit('add-cue-at-time', playerTime())
+}
+function gridText(text) {
+  return text?.trim() ? text.trim().replace(/\s*\n\s*/g, ' ↵ ') : '（空字幕）'
+}
+function durationFor(cue) {
+  const timing = subtitleBounds(cue)
+  return timing ? `${(timing.end - timing.start).toFixed(3)} s` : '—'
 }
 async function openVideoFile() {
   const input = document.getElementById('subtitleEditorVideoPath')
@@ -241,10 +457,7 @@ async function openVideoFile() {
   input?.focus()
 }
 async function revealCue(uid) {
-  if (!props.cues.some(cue => cue.uid === uid)) return
-  if (!matchingUids.value.has(uid)) cueQuery.value = ''
-  activeCueUid.value = uid
-  await nextTick()
+  await selectCue(uid, { seek: false })
 }
 defineExpose({ revealCue })
 
@@ -285,12 +498,19 @@ function pairRepairActionLabel(issue) {
 const currentTimeLabel = computed(() => formatSrtTime(currentTime.value))
 const durationLabel = computed(() => videoDuration.value > 0 ? formatSrtTime(videoDuration.value) : '')
 const previewCue = computed(() => props.cues.find((cue) => cue.uid === previewCueUid.value) || null)
-const previewSubtitleVisible = computed(() => (
-  Boolean(previewWindow.value)
-  && Boolean(previewCue.value)
-  && Boolean(String(previewCue.value?.text || '').trim())
-  && getSubtitlePreviewState(previewWindow.value, currentTime.value).active
-))
+const currentCue = computed(() => {
+  if (!videoReady.value) return null
+  const seconds = currentTime.value
+  return props.cues.find(cue => {
+    const start = cue.start
+    const end = cue.end
+    return start <= seconds && seconds < end
+  }) || null
+})
+const videoOverlayText = computed(() => {
+  if (!previewWindow.value) return currentCue.value?.text || ''
+  return getSubtitlePreviewState(previewWindow.value, currentTime.value).active ? previewCue.value?.text || '' : ''
+})
 
 watch(() => props.videoPath, () => resetVideoState({ pause: true }))
 watch(previewCue, (cue) => {
@@ -311,10 +531,13 @@ function resetVideoState({ pause = false } = {}) {
 function onVideoLoaded() {
   const player = videoRef.value
   if (!player) return
+  const firstMetadata = !videoReady.value
   const duration = Number(player.duration)
   videoDuration.value = Number.isFinite(duration) && duration > 0 ? duration : 0
   videoReady.value = true
   videoError.value = ''
+  const timing = firstMetadata && autoSeek.value ? subtitleBounds(activeCue.value) : null
+  if (timing) seekVideo(timing.start)
   syncVideoTime()
 }
 
@@ -362,6 +585,15 @@ function playerTime() {
   return currentTime.value
 }
 
+function seekVideo(seconds) {
+  const player = videoRef.value
+  if (!player || !videoReady.value || !Number.isFinite(seconds)) return
+  clearCuePreview({ pause: true })
+  const time = Math.min(videoDuration.value || seconds, Math.max(0, seconds))
+  player.currentTime = time
+  currentTime.value = time
+}
+
 function addCueAtCurrentTime() {
   emit('add-cue-at-time', playerTime())
 }
@@ -370,9 +602,13 @@ function setCueBoundary(uid, boundary) {
   emit('set-cue-boundary', uid, boundary, playerTime())
 }
 
+function setWaveformBoundary({ edge, time }) {
+  if (activeCue.value && !props.loading) emit('set-cue-boundary', activeCueUid.value, edge, time)
+}
+
 function playCue(cue) {
   const player = videoRef.value
-  if (!player || !videoReady.value) return
+  if (!player || !videoReady.value || !cue) return
   let preview
   try {
     preview = buildSubtitleCuePreview(cue, { videoDuration: videoDuration.value })
@@ -391,8 +627,8 @@ function playCue(cue) {
   currentTime.value = preview.seekTime
   const playResult = player.play()
   if (playResult?.catch) {
-    playResult.catch(() => {
-      if (token !== previewPlayToken) return
+    playResult.catch((error) => {
+      if (token !== previewPlayToken || error?.name === 'AbortError') return
       clearCuePreview()
       previewError.value = '浏览器未能开始播放，请点击视频后再试。'
     })

@@ -1,0 +1,124 @@
+/* Subtitle workstation: one editor, one ruler, and a stable grid. */
+.aegi-editor.editor-studio { padding: clamp(12px, 2vw, 22px); }
+.aegi-editor .studio-page-head { align-items: center; flex-wrap: wrap; gap: 5px 18px; padding-bottom: 3px; margin-bottom: 6px; }
+.aegi-editor .studio-page-head > div:first-child { min-width: 0; }
+.aegi-editor .studio-page-head h2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: min(54vw, 700px); }
+.aegi-editor .studio-page-head p { margin: 2px 0 0; font-size: 12px; }
+.aegi-editor .editor-save-actions { padding-top: 0; gap: 7px; flex-wrap: wrap; }
+.aegi-editor .editor-save-actions button { min-height: 34px; padding: 5px 10px; }
+.aegi-editor kbd { display: inline-block; padding: 0 3px; border: 1px solid #a7baad; border-radius: 3px; background: #edf5ef; color: #294b39; white-space: nowrap; font: 10px/1.55 ui-monospace, monospace; }
+.aegi-shortcuts { position: relative; flex-shrink: 0; }
+.aegi-shortcuts > summary { display: flex; align-items: center; min-height: 34px; padding: 4px 8px; border: 1px solid var(--line-strong); border-radius: 8px; list-style: none; color: #294b39; font-size: 12px; cursor: pointer; }
+.aegi-shortcuts > summary::-webkit-details-marker { display: none; }
+.aegi-shortcuts[open] > summary, .aegi-shortcuts > summary:hover { background: #edf5ef; }
+.aegi-shortcuts > summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.aegi-shortcuts-panel { position: absolute; z-index: 12; right: 0; top: calc(100% + 6px); overflow: auto; width: min(330px, calc(100vw - 32px)); max-height: 70dvh; padding: 7px 12px; border: 1px solid var(--line-strong); border-radius: 8px; background: #fff; box-shadow: 0 10px 24px #20362c26; }
+.aegi-shortcuts-panel h3 { margin: 5px 0 2px; color: #244938; font-size: 12px; }
+.aegi-shortcuts-panel dl { display: grid; gap: 3px; margin: 0; }
+.aegi-shortcuts-panel dl > div { display: grid; grid-template-columns: minmax(117px, 36%) 1fr; align-items: center; column-gap: 7px; }
+.aegi-shortcuts-panel dd { margin: 0; color: #35473d; font-size: 11px; }
+.aegi-shortcuts-panel p { margin: 7px 0 0; border-top: 1px solid var(--line); padding-top: 4px; font-size: 11px; }
+.aegi-editor .editor-file-details { margin-bottom: 8px; padding: 0 0 5px; }
+.aegi-editor .editor-file-details > summary { padding: 7px 0; }
+.aegi-editor .editor-file-details:not([open]) { padding: 0; }
+.aegi-editor .editor-feedback { margin: 0 0 8px; }
+.aegi-workbench { display: grid; min-width: 0; gap: 10px; }
+.aegi-editor-deck { display: grid; min-width: 0; grid-template-columns: minmax(250px, .86fr) minmax(0, 1.14fr); gap: 10px; align-items: start; }
+.aegi-preview, .aegi-compose, .aegi-grid-panel { min-width: 0; border: 1px solid var(--line-strong); border-radius: 9px; background: #fff; }
+.aegi-preview, .aegi-compose { padding: 10px; }
+.aegi-pane-heading { display: flex; min-width: 0; align-items: center; justify-content: space-between; gap: 8px; margin: 0 0 7px; font-size: 12px; color: #35473d; }
+.aegi-pane-heading label { display: inline-flex; align-items: center; gap: 5px; margin: 0; font-size: 11px; color: #475b50; }
+.aegi-pane-heading input[type=checkbox] { margin: 0; inline-size: 13px; block-size: 13px; accent-color: #21734d; }
+.aegi-editor .subtitle-video-stage { border-radius: 5px; background: #141b17; }
+.aegi-editor .subtitle-video-stage video { max-height: clamp(155px, 33dvh, 340px); height: auto; aspect-ratio: 16 / 9; width: 100%; object-fit: contain; }
+.aegi-editor .subtitle-video-overlay { font-size: clamp(13px, 1.6vw, 22px); }
+.aegi-editor .editor-player-toolbar { margin-top: 7px; gap: 7px; }
+.aegi-editor .editor-player-toolbar > span { color: #53665a; white-space: nowrap; }
+.aegi-editor .editor-player-toolbar button { flex-shrink: 0; min-height: 28px; }
+.aegi-editor .editor-no-video { padding: 18px; min-height: 142px; gap: 6px; }
+.aegi-editor .editor-no-video p { margin: 0; }
+.aegi-preview > .status { margin: 6px 0 0; font-size: 12px; }
+.aegi-compose { align-self: stretch; }
+.aegi-audio-head { display: flex; flex-wrap: wrap; align-items: baseline; min-width: 0; gap: 4px 9px; margin-bottom: 5px; }
+.aegi-audio-head strong { font-size: 12px; color: #35473d; }
+.aegi-audio-head > span { min-width: 0; color: #596c61; font-size: 11px; }
+.aegi-audio-head button { min-height: 23px; padding: 2px 5px; }
+.aegi-audio-track { position: relative; height: 60px; margin: 0 3px; border-radius: 4px; border: 1px solid #2a4b3c; background: repeating-linear-gradient(90deg,#20362c 0,#20362c calc(12.5% - 1px),#355243 calc(12.5% - 1px),#355243 12.5%); isolation: isolate; cursor: crosshair; touch-action: none; }
+.aegi-waveform { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.aegi-waveform path { fill: none; stroke: #a9e6c0; stroke-width: 1.25; opacity: .92; }
+.aegi-audio-midline, .aegi-audio-selection, .aegi-audio-playhead { position: absolute; pointer-events: none; }
+.aegi-audio-midline { left: 0; right: 0; top: 50%; height: 1px; background: #8ca89a55; }
+.aegi-audio-selection { top: 0; bottom: 0; background: #75cfa238; }
+.aegi-audio-playhead { top: 0; bottom: 0; width: 2px; background: #ffc87c; }
+.aegi-editor button.aegi-audio-handle { position: absolute; top: -1px; bottom: -1px; width: 12px; min-height: 0; min-width: 0; padding: 0; margin: 0; transform: translateX(-50%); border: 0; border-radius: 0; background: transparent; cursor: ew-resize; touch-action: none; }
+.aegi-audio-handle::before { content: ""; position: absolute; inset: 0 5px; background: #f3fff7; }
+.aegi-audio-handle::after { content: ""; position: absolute; top: 0; left: 2px; height: 10px; width: 8px; border-radius: 2px; background: #c5f7d7; }
+.aegi-audio-handle.edge-end::after { top: auto; bottom: 0; }
+.aegi-audio-handle:hover::after, .aegi-audio-handle:focus-visible::after { background: #ffdb9f; }
+.aegi-audio-scale { display: flex; justify-content: space-between; padding: 3px; color: #455b4f; font: 10px ui-monospace, monospace; }
+.aegi-audio-placeholder { margin: 0; min-height: 28px; display: flex; align-items: center; color: #51675a; background: #f1f6f3; padding: 4px 7px; font-size: 11px; border-radius: 4px; }
+.aegi-current-cue { border-top: 1px solid var(--line); margin-top: 5px; padding-top: 6px; min-width: 0; }
+.aegi-duration { color: #506358; font: 11px ui-monospace, monospace; }
+.aegi-time-editor { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+.aegi-time-field > label { display: block; margin: 0 0 2px; font-size: 11px; color: #475b50; }
+.aegi-time-field > div { display: flex; min-width: 0; gap: 4px; }
+.aegi-time-field input { padding: 4px 5px; min-width: 0; min-height: 28px; border-color: var(--line-strong); font: 12px ui-monospace, monospace; }
+.aegi-time-field button { min-height: 28px; padding: 3px 5px; flex-shrink: 0; font-size: 10px; white-space: nowrap; }
+.aegi-current-cue textarea { margin: 7px 0 3px; min-height: 56px; padding: 7px; width: 100%; border-color: var(--line-strong); font-size: 14px; line-height: 1.5; resize: vertical; display: block; }
+.aegi-cue-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.aegi-cue-actions .aegi-inline-keys { display: flex; flex-wrap: wrap; gap: 5px 8px; margin-left: auto; color: #4e6356; font-size: 10px; }
+.aegi-cue-actions > button:not(.secondary) kbd { margin-left: 4px; color: #fff; border-color: #b8dac4; background: transparent; }
+.aegi-cue-actions button { min-height: 26px; padding: 4px 7px; }
+.aegi-editor .cue-timing-tools { margin-top: 5px; padding-top: 4px; }
+.aegi-editor .cue-timing-tools > summary { color: #46594f; padding: 2px 0; }
+.aegi-editor .cue-structure-actions { margin-top: 7px; padding-top: 7px; }
+.aegi-editor .aegi-grid-toolbar { margin: 0; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+.aegi-grid-toolbar .studio-search { flex: 0 1 310px; height: 30px; min-height: 30px; }
+.aegi-grid-toolbar > .toolbar { gap: 5px; }
+.aegi-grid-toolbar button { min-height: 28px; padding: 4px 7px; }
+.aegi-grid-title { flex-shrink: 0; color: #35473d; font-size: 12px; }
+.aegi-grid-title span { color: #52665a; font: 11px ui-monospace, monospace; margin-left: 6px; }
+.aegi-grid-keys { white-space: nowrap; color: #52665a; font-size: 11px; }
+.aegi-grid-keys kbd + kbd { margin-left: 2px; }
+.aegi-grid-scroll { min-height: 98px; height: clamp(162px, calc(100dvh - 485px), 480px); overflow: auto; scrollbar-width: thin; overscroll-behavior: contain; }
+.aegi-grid { width: 100%; min-width: 480px; table-layout: fixed; border-spacing: 0; font-size: 12px; }
+.aegi-col-number { width: 4.3ch; }
+.aegi-col-time { width: 15ch; }
+.aegi-col-duration { width: 9ch; }
+.aegi-grid thead th { position: sticky; z-index: 2; top: 0; background: #edf4ef; color: #385044; text-align: left; font-weight: 650; height: 28px; }
+.aegi-grid th, .aegi-grid td { padding: 4px 7px; height: 30px; border-bottom: 1px solid #e4ebe6; }
+.aegi-grid tbody th, .aegi-grid tbody td:not(.aegi-grid-text) { font: 11px ui-monospace, monospace; white-space: nowrap; color: #3f584b; }
+.aegi-grid tbody th { text-align: right; }
+.aegi-grid tbody tr { cursor: pointer; }
+.aegi-grid tbody tr:nth-child(even) { background: #f5f8f6; }
+.aegi-grid tbody tr:hover { background: #eaf4ee; }
+.aegi-grid tbody tr.playing:not(.selected) { background: #fff3d9; }
+.aegi-editor .aegi-grid tbody tr.selected { background: #d9efe0; color: #173827; outline: 0; }
+.aegi-grid tbody tr.selected th { box-shadow: inset 3px 0 #2c7850; color: #183c29; }
+.aegi-grid tbody tr:focus-visible, .aegi-grid tbody tr.selected:focus-visible { outline: 2px solid #2b7b53; outline-offset: -2px; }
+.aegi-grid-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.aegi-table-empty { display: flex; align-items: center; padding: 9px; gap: 8px; color: #52665a; }
+.aegi-editor .editor-batch { margin-top: 0; }
+@media (max-width: 950px) {
+  .aegi-editor-deck { grid-template-columns: minmax(0, .78fr) minmax(0, 1.22fr); }
+  .aegi-editor .subtitle-video-stage video { max-height: 235px; }
+  .aegi-grid-keys { display: none; }
+}
+@media (max-width: 710px) {
+  .aegi-editor-deck { grid-template-columns: 1fr; }
+  .aegi-editor .studio-page-head h2 { max-width: 82vw; }
+  .aegi-editor .subtitle-video-stage video { max-height: 210px; }
+  .aegi-shortcuts-panel { position: fixed; top: 75px; right: 12px; }
+  .aegi-editor .aegi-grid-toolbar { flex-wrap: wrap; }
+  .aegi-grid-toolbar .studio-search { flex: 1 1 130px; }
+  .aegi-grid-scroll { height: 235px; }
+}
+@media (max-width: 480px) {
+  .aegi-grid { min-width: 300px; }
+  .aegi-col-number { width: 3.1ch; }
+  .aegi-col-time { width: 13ch; }
+  .aegi-grid .aegi-col-duration, .aegi-grid tr > :nth-child(4) { display: none; }
+  .aegi-grid th, .aegi-grid td { padding-inline: 4px; }
+  .aegi-grid tbody td:not(.aegi-grid-text) { font-size: 10px; }
+  .aegi-time-field input { font-size: 11px; padding-inline: 4px; }
+}
