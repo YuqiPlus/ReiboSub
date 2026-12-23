@@ -163,15 +163,15 @@ def covered_scene(row, lines, speech):
     return sum(any(d["l"] - 100 <= m < d["h"] + 100 for d in text) for m in words) >= 0.80 * len(words)
 
 
-def combine(screen, speech, decisions, *, proposals=None, base=None, roles=None):
+def combine(screen, speech, decisions, *, proposals=None, base=None, roles=None, screen_only=False):
     runs = list(segments(speech))
     voice = [voice_turn(run, speech) for run in runs]
     for i, v in enumerate(voice):
         v["review"] = (roles or {}).get(str(i))
     # V4's on-screen decisions and corroborated suggestions remain candidates,
     # not a veto on the independent speech timeline.
-    data = dict(base) if base is not None else fuse(screen, speech, decisions)
-    if proposals is not None and base is None:
+    data = dict(base) if base is not None else fuse(screen, speech, decisions, screen_only=screen_only)
+    if not screen_only and proposals is not None and base is None:
         from video_translate.ocr4.recheck import apply
 
         apply(data, speech, proposals)
@@ -179,6 +179,9 @@ def combine(screen, speech, decisions, *, proposals=None, base=None, roles=None)
         from .visual import clean
 
         clean(data, screen, speech, voice)
+    if screen_only:
+        data.update(voice=voice, arbitration=[], duplicates=[])
+        return data
     lines, dropped = one_copy(data["track"])
     audit = []
     for idx, (run, utterance) in enumerate(zip(runs, voice, strict=True)):
@@ -192,7 +195,9 @@ def combine(screen, speech, decisions, *, proposals=None, base=None, roles=None)
             if role == "M":
                 status = "non_dialogue"
             elif role == "D" and nearby:
-                status = "screen_paraphrase"
+                # This is a turn-level vote, not proof that the remaining
+                # words were shown. Hybrid 2.3 checks the final visible rows.
+                status = "coverage_unverified"
             elif not reliability(row):
                 status = "weak"
             elif (

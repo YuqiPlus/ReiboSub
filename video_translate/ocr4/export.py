@@ -86,7 +86,7 @@ def layout(dialogue, captions, *, limit=None):
     return result
 
 
-def export(folder, dest=None, proposals=None):
+def export(folder, dest=None, proposals=None, *, scene_coverage=False):
     def load(name):
         return json.loads((folder / (name + ".json")).read_bytes())
 
@@ -101,6 +101,17 @@ def export(folder, dest=None, proposals=None):
     if dest is not None:
         dest.mkdir()
         folder = dest
+    if scene_coverage:
+        from video_translate.hybrid23.__main__ import dialogue_reviewer
+        from video_translate.hybrid23.dialogue import scene_coverage as review_coverage
+
+        rows = [dict(id=i, a=r["l"], b=r["h"], t=r["t"], role="D" if i < len(track) else "C",
+                     audio=r["source"] in {"audio","recheck","voice"})
+                for i, r in enumerate(track + caps)]
+        report = review_coverage(rows, speech, dialogue_reviewer(folder / "coverage"))
+        remove = {c["id"] for c in report["checks"] if c["status"] == "covered"}
+        track = [r for i,r in enumerate(track) if i not in remove]
+        data["scene_coverage"] = dict(report, removed=sorted(remove))
     synced = snap(track + caps)
     track, caps = synced[: len(track)], synced[len(track) :]
     data.update(track=track, caps=caps)
@@ -142,4 +153,5 @@ if __name__ == "__main__":
     root = Path(sys.argv[1])
     export(root)
     if "--review" in sys.argv:
-        export(root, root / "checked", json.loads((root / "proposals.json").read_bytes()))
+        export(root, root / "checked", json.loads((root / "proposals.json").read_bytes()),
+               scene_coverage="--scene-coverage" in sys.argv)

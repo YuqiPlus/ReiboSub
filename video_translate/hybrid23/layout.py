@@ -70,6 +70,43 @@ def flatten(rows):
     ]
 
 
+def paired_srt(rows):
+    return [(a, b, "\n".join(z["t"] for z in live)) for a, b, live in paired_states(rows)]
+
+
+def paired_states(rows):
+    """Snap only the flat SRT projection. Keep both independent tracks intact."""
+    from collections import defaultdict
+
+    edges = defaultdict(list)
+    voice = set()
+    for i, row in enumerate(rows):
+        for field in ("a", "b"):
+            t = row[field]
+            edges[t].append((i, field))
+            if row.get("source") == "asr310":
+                voice.add(t)
+    # A cut a few ms either side of an ASR boundary is one playback change.
+    # Never collapse both ends of a cue or join through a genuine blank.
+    clusters, active = [], 0
+    for t in sorted(edges):
+        if (not active or t-clusters[-1][0] >= 100
+                or any(k == "b" and rows[i]["a"] >= clusters[-1][0] for i, k in edges[t])):
+            clusters.append([])
+        clusters[-1].append(t)
+        active += sum(1 if field == "a" else -1 for _, field in edges[t])
+    mapping = {}
+    for index, group in enumerate(clusters):
+        # Prefer the speech clock, but don't shift a cluster so late that the
+        # next boundary leaves a new flash. Never move across a blank.
+        point = next((t for t in group if t in voice), group[0])
+        if index + 1 < len(clusters):
+            point = min(point, max(group[0], clusters[index+1][0]-100))
+        mapping.update(dict.fromkeys(group, point))
+    projected = [dict(r, a=mapping[r["a"]], b=mapping[r["b"]]) for r in rows]
+    return [(a, b, sorted(live, key=lambda r: r["order"])) for a, b, live in states(projected)]
+
+
 def wrap(t, maxw):
     lines = []
     while width(t) > maxw:
@@ -137,9 +174,39 @@ def event(a, b, x, y, t, style="Base", tag=""):
     return f"Dialogue: 0,{stamp(a)},{stamp(b)},{style},,0,0,0,,{{\\pos({x},{int(y)}){tag}}}{safe}\n"
 
 
-def ass(rows):
+def paired_lanes(rows, maxw):
+    """Reserve fixed, reusable dialogue slots below the caption slots."""
+    stack = []
+    until = -1
+    for row in rows:
+        if row["a"] >= until and stack:
+            yield _stack(stack, maxw)
+            stack = []
+        stack.append(row)
+        until = max(until, row["b"])
+    if stack:
+        yield _stack(stack, maxw)
+
+
+def _stack(rows, maxw):
+    slots, placed = [], []
+    for role in ("C", "D"):
+        first = len(slots)
+        for row in rows:
+            if row["role"] != role:
+                continue
+            lines = [part for line in row["t"].splitlines() for part in wrap(line, maxw)]
+            start = first
+            while any(t > row["a"] for t in slots[start:start+len(lines)]):
+                start += 1
+            slots[start:start+len(lines)] = [row["b"]] * len(lines)
+            placed.append(dict(row, start=start, lines=lines))
+    return len(slots), placed
+
+
+def ass(rows, *, paired=False):
     txt = header(1920, 1080)
-    for h, group in lanes(rows, 36):
+    for h, group in (paired_lanes if paired else lanes)(rows, 36):
         if h > 17:
             raise ValueError(
                 "More than 17 stacked lines in ASS; check input for long overlays"

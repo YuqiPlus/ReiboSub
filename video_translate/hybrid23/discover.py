@@ -6,11 +6,78 @@ from bisect import bisect_left
 from collections import defaultdict
 from statistics import median
 
+from video_translate.ocr4.overlays import anchors, inside
+
 from .evidence import nearby, norm, sim
+from .timing import states
 
 
 def box_center(b):
     return (b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5
+
+
+def flashes(evidence, trace):
+    """Prioritize stationary fragments, A→A+B→A insertions and brief captions.
+
+    Inspect whole line lifetimes, not the short SRT slices created by overlaps.
+    Only a located caption, never a voice or dialogue, may go to removal review.
+    """
+    fixed = evidence.overlays or anchors(evidence.samples)
+    playback = list(states(trace["rows"]))
+    inserted = set()
+    for (_, left, before), (a, b, now), (right, _, after) in zip(
+        playback, playback[1:], playback[2:]
+    ):
+        if left != a or b != right or b-a > 1500:
+            continue
+        common = {i for z in before for i in z["ids"]}
+        if common and common == {i for z in after for i in z["ids"]}:
+            current = {i for z in now for i in z["ids"]}
+            if common < current:
+                inserted.update(current - common)
+    # A moving sign may be split into several tracks and then packed into
+    # one line. Inspect each part and any neighbouring label independently.
+    short = {z["id"] for z in trace["spans"] if z["role"] == "C" and z["b"]-z["a"] <= 550}
+    companions = {i for row in trace["rows"] if short.intersection(row["ids"])
+                  for i in row["ids"] if i not in short}
+    related = [s for s in trace["spans"] if s["id"] in companions and s.get("xy")]
+    candidates = []
+    for z in trace["spans"]:
+        if z["role"] != "C" or not z["xy"]:
+            continue
+        x, y = z["xy"]
+        a, b = z["a"], z["b"]
+        hits = []
+        if not norm(z["t"]):
+            continue
+        companion = z["id"] in companions or any(
+            max(a, s["a"]) < min(b, s["b"]) and abs(s["xy"][0]-x) <= 120
+            and abs(s["xy"][1]-y) <= 55 for s in related)
+        for t, boxes in nearby(evidence, a, b):
+            for box, text, p in boxes:
+                u, v = box_center(box)
+                if abs(u-x) <= (90 if companion else 18) and abs(v-y) <= (35 if companion else 14) and norm(text) == norm(z["t"]):
+                    hits.append((t, box))
+        if not hits:
+            continue
+        t, box = min(hits, key=lambda pair: abs(pair[0] - (a+b)/2))
+        anchor = next((m for m in fixed if inside(box, m)), None)
+        if anchor:
+            reason = "fixed"
+        elif z["id"] in inserted:
+            reason = "insertion"
+        elif b-a <= 550:
+            reason = "short"
+        elif companion:
+            reason = "companion"
+        else:
+            continue
+        candidates.append(dict(id=z["id"], a=a, b=b, t=z["t"], when=t, box=box,
+                               observations=hits,
+                               reason=reason, anchor=anchor, exact=len(hits)))
+    return sorted(candidates, key=lambda e: (
+        e["reason"] != "fixed", e["reason"] == "companion", e["b"]-e["a"], e["a"]
+    ))
 
 
 def plan(evidence, trace):

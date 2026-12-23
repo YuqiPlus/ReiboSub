@@ -329,6 +329,75 @@ def align(evidence, spans):
     return spans
 
 
+def dialogue_handoffs(evidence, spans):
+    """Retire a stale audio tail at the next corroborated on-screen utterance.
+
+    Unlike edge snapping this is asymmetric: never move a visible line, fill
+    a gap, or shorten a caption. An overlap by itself isn't a turn change.
+    """
+    voices = evidence.tracks.get("voice", [])
+    if not voices:
+        return []
+    by_text = defaultdict(list)
+    for row in evidence.tracks.get("track", []):
+        by_text[row["t"]].append(row)
+
+    audio = []
+    screen = defaultdict(list)
+    for span in spans:
+        if span["role"] != "D":
+            continue
+        # Upstream snaps by up to 125 ms. Match both original endpoints, not
+        # just the string: the same words can be spoken several times.
+        hits = [
+            r for r in by_text[span["t"]]
+            if abs(r["l"] - span["a0"]) <= 125 and abs(r["h"] - span["b0"]) <= 125
+        ]
+        if len(hits) != 1:
+            continue
+        row = hits[0]
+        if row.get("source") == "screen" and row.get("n", 0) >= 2:
+            screen[span["a"]].append(span)
+        elif row.get("source") in {"audio", "voice", "recheck"} and row.get("speaker") and not span["xy"]:
+            audio.append((span, row["speaker"]))
+
+    starts = sorted(screen)
+    edits = []
+    for old, speaker in audio:
+        end = old["b"]
+        for cut in starts[bisect_left(starts, end - 700):bisect_left(starts, end)]:
+            # Protect interjections and substantial simultaneous speech.
+            if cut - old["a"] < max(600, 2 * (end - cut)):
+                continue
+            lines = [z for z in screen[cut] if z["b"] >= end + 250]
+            if not lines:
+                continue
+            overlapping = [v for v in voices if v["l"] < end and v["h"] > cut and v.get("review") != "M"]
+            if not overlapping or any(v.get("speaker") != speaker for v in overlapping):
+                continue
+            # A second recognition of the incoming dialogue must account for
+            # the overlap. Accept a line within a multi-line screen utterance.
+            if len(overlapping) != 1:
+                continue
+            voice = overlapping[0]
+            if (not cut - 750 <= voice["l"] <= cut + 125 or voice["h"] < end
+                    or voice["l"] <= old["a"] or voice.get("review") == "A"):
+                continue
+            spoken = norm(voice["t"])
+            previous = norm(old["t"])
+            if not spoken or not previous or previous in spoken or spoken in previous:
+                continue
+            match = next((z for z in lines if len(norm(z["t"])) >= 3 and
+                          (norm(z["t"]) in spoken or sim(z["t"], spoken) >= .8)), None)
+            if match is None:
+                continue
+            old["b"] = cut
+            edits.append({"kind": "dialogue_handoff", "id": old["id"], "next_id": match["id"],
+                          "was": end, "now": cut, "speaker": speaker, "voice_start": voice["l"]})
+            break
+    return edits
+
+
 def states(spans):
     by = defaultdict(list)
     for s in spans:

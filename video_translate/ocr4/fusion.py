@@ -142,7 +142,7 @@ def background(row, lines):
     return None
 
 
-def fuse(rows, speech, decisions):
+def fuse(rows, speech, decisions, *, screen_only=False):
     votes = {int(k): v for group, _ in decisions for k, v in group.items()}
     memory = Counter(key(r["t"]) for r in rows if r["p"] >= 0.93 and r["n"] >= 3)
     lanes = {"C": [], "D": [], "N": []}
@@ -157,6 +157,8 @@ def fuse(rows, speech, decisions):
         else:
             captions.append(r)
     audit = []
+    if screen_only:
+        return dict(track=dialogue, caps=captions, ignored=lanes["N"], review=audit, reviewed=len(votes))
 
     def suggest(t, a, b, source):
         new, status = addition(t, a, b, speech, dialogue)

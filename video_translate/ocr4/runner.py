@@ -167,6 +167,8 @@ def launch_worker(payload, app, label, directory, worker, *, review):
     def target(job_id):
         def execute(stage, args, env):
             app._append_log(job_id, label + " · " + stage)
+            if args[3] == "video_translate.ocr4.export" and payload.get("scene_coverage") is True:
+                args = [*args, "--scene-coverage"]
             if args[3].split(".")[-1] in {"speech", "turns", "overlap"}:
                 env = {**env, "REIBOSUB_LOCAL_ASR_JOB": "1"}
             app._run_command(job_id, args, env_overrides=env)

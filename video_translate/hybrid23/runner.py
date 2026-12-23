@@ -12,14 +12,20 @@ from video_translate.ocr4.runner import launch_worker, raw_stages, run_stages
 from . import VERSION
 
 
-def stages(video, root, review):
+def stages(video, root, review, *, screen_only=False, use_asr310=False):
+    paired = use_asr310 and not screen_only
     jobs = raw_stages(video, root)
+    for _, args in jobs:
+        if args[3] == "video_translate.ocr4.scan":
+            args.append("--mask-logos")
     draft = root / "draft"
     cmd = [sys.executable, "-u", "-m"]
     flags = ["--review"] if review else []
+    if screen_only or paired:
+        flags.append("--screen-only")
     jobs.append(
         (
-            "画面与口语独立追踪、融合去重",
+            "独立提取画面对白与配字" if paired else "画面与口语独立追踪、融合去重",
             [
                 *cmd,
                 "video_translate.hybrid1",
@@ -27,13 +33,14 @@ def stages(video, root, review):
                 str(root / "raw"),
                 "--out",
                 str(draft),
+                *(["--allow-empty-screen"] if paired else []),
                 *flags,
             ],
         )
     )
     jobs.append(
         (
-            "稳定组轴、排版及视觉去噪",
+            "独立校准画面轴、视觉去噪和花字复核" if paired else "交叉校准语音时间、稳定组轴、排版及视觉去噪",
             [
                 *cmd,
                 "video_translate.hybrid23",
@@ -41,18 +48,31 @@ def stages(video, root, review):
                 str(draft / "result/play.ko.srt"),
                 "--tracks",
                 str(draft / "result/tracks.json"),
+                "--speech",
+                str(draft / "evidence/speech.json"),
                 "--raw",
                 str(root / "raw.jsonl"),
                 "--video",
                 str(video),
                 "--out",
-                str(root / "result"),
-                "--max-calls",
-                "30",
+                str(root / ("screen" if paired else "result")),
+                *(["--review-roles"] if review else []),
+                *([] if screen_only or paired else ["--scene-coverage"]),
                 *flags,
             ],
         )
     )
+    if paired:
+        jobs.append(("ASR 3.10 · 独立识别整片对白", [
+            *cmd, "video_translate.asr310", str(video), "--output-dir", str(root / "asr310"),
+        ]))
+        jobs.append(("按场景核对画面和语音，整句纠错与去重", [
+            *cmd, "video_translate.hybrid23.pair", "--screen", str(root / "screen"),
+            "--asr", str(root / "asr310/source.asr310.srt"), "--out", str(root / "result"),
+            "--raw", str(root / "raw.jsonl"), "--speech", str(draft / "evidence/speech.json"),
+            "--video", str(video),
+            *(["--review"] if review else []),
+        ]))
     return jobs
 
 
@@ -100,11 +120,18 @@ def surface_audit(review, raw):
     return audit
 
 
-def run(video, root, *, review, execute, role_review):
+def run(video, root, *, review, execute, role_review, screen_only=False, use_asr310=False, title=""):
     root = root.resolve()
 
     def dispatch(stage, args, env):
+        if args[3] == "video_translate.asr310":
+            env = {**env, "REIBOSUB_LOCAL_ASR_JOB": "1"}
+        if args[3] == "video_translate.hybrid23.pair" and title:
+            args = [*args, "--title=" + " ".join(title.split())[:200]]
         if args[3] == "video_translate.hybrid23" and review:
+            overlays = root / "raw.overlays.json"
+            if overlays.is_file():
+                args = [*args, "--overlays", str(overlays)]
             audit = surface_audit(role_review, root / "raw.jsonl")
             if audit:
                 path = root / "surfaces.json"
@@ -116,7 +143,7 @@ def run(video, root, *, review, execute, role_review):
     run_stages(
         video.resolve(),
         root,
-        stages,
+        partial(stages, screen_only=screen_only, use_asr310=use_asr310),
         version="hybrid-" + VERSION,
         review=review,
         execute=dispatch,
@@ -135,11 +162,18 @@ def run(video, root, *, review, execute, role_review):
         "source_srt": str(play),
         "play_srt": str(play),
         "trace": str(trace),
+        **({"asr310_srt": str(root / "asr310/source.asr310.srt"),
+            "screen_trace": str(root / "screen/trace.json")} if use_asr310 and not screen_only else {}),
+        "speech_timing": str(root / "draft/evidence/speech.json"),
         "review_coverage": report.get("usage", {}),
+        "dialogue_coverage": report.get("dialogue_audit", {}).get("counts", {}),
         "filtered": len(report.get("filtered", [])),
     }
 
 
 def launch(payload, app):
-    worker = partial(run, role_review=payload.get("screen_role_review", {}))
+    worker = partial(run, role_review=payload.get("screen_role_review", {}),
+                     title=payload.get("video_title") or "",
+                     use_asr310=payload.get("use_asr310") is True,
+                     screen_only=payload.get("screen_only") is True)
     return launch_worker(payload, app, "Hybrid 2.3", "hybrid23", worker, review=True)

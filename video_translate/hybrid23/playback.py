@@ -7,8 +7,9 @@ import re
 from video_translate.utils.timecode import parse_srt_time
 
 from . import VERSION
-from .layout import ass, flatten, pack, srtstamp
-from .timing import align, clean
+from .layout import ass, flatten, pack, paired_srt, srtstamp
+from .speech_timing import calibrate
+from .timing import align, clean, dialogue_handoffs
 
 
 def load_srt(path):
@@ -26,14 +27,20 @@ def load_srt(path):
     return seq
 
 
-def baseline(seq, evidence):
+def baseline(seq, evidence, *, speech=None, activity=None):
     spans, edits = clean(evidence, seq)
     align(evidence, spans)
+    edits.extend(dialogue_handoffs(evidence, spans))
+    if speech and activity:
+        edits.extend(calibrate(spans, evidence.tracks, speech, activity))
     return {"rows": pack(spans), "spans": spans, "edits": edits}
 
 
 def render(trace):
-    seq = flatten(trace["rows"])
+    from .caption_consistency import display_rows
+    rows = display_rows(trace)
+    paired = trace.get("dialogue_audit", {}).get("engine") == "asr310"
+    seq = (paired_srt if paired else flatten)(rows)
     if any(b - a < 100 for a, b, _ in seq):
         raise ValueError(
             "Playback segment shorter than 100 ms; inspect the source timeline"
@@ -42,7 +49,7 @@ def render(trace):
         f"{i}\n{srtstamp(a)} --> {srtstamp(b)}\n{s}\n\n"
         for i, (a, b, s) in enumerate(seq, 1)
     )
-    return {"play.ko.srt": text, "stable.ko.ass": ass(trace["rows"])}
+    return {"play.ko.srt": text, "stable.ko.ass": ass(rows, paired=paired)}
 
 
 def save(dest, trace):

@@ -13,6 +13,7 @@ class Evidence:
     samples: list = field(default_factory=list)
     tracks: dict = field(default_factory=dict)
     audit: dict = field(default_factory=dict)
+    overlays: list = field(default_factory=list)
     times: list = field(init=False)
 
     def __post_init__(self):
@@ -21,7 +22,7 @@ class Evidence:
             raise ValueError("OCR frames must be in chronological order")
 
     @classmethod
-    def load(cls, raw=None, tracks=None, audit=None):
+    def load(cls, raw=None, tracks=None, audit=None, overlays=None):
         samples = []
         if raw is not None:
             with raw.open(encoding="utf-8") as f:
@@ -30,6 +31,7 @@ class Evidence:
             samples,
             json.loads(tracks.read_bytes()) if tracks else {},
             json.loads(audit.read_bytes()) if audit else {},
+            json.loads(overlays.read_bytes()) if overlays else [],
         )
 
 

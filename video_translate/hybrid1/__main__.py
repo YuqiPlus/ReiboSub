@@ -55,7 +55,7 @@ def output(data, duration, dest):
     print(dest, counts, stats["decisions"], stats["duplicates"], flush=True)
 
 
-def replay(path, dest, base=None):
+def replay(path, dest, base=None, *, screen_only=False, allow_empty_screen=False):
     speech = read(path / "speech.json")
     props = path / "proposals.json"
     roles = path / "voice_roles.json"
@@ -66,7 +66,14 @@ def replay(path, dest, base=None):
         base=base,
         roles=read(roles) if roles.exists() else {},
         proposals=read(props) if props.exists() else None,
+        screen_only=screen_only,
     )
+    if screen_only:
+        # Keep the voice evidence for auditing, never as a displayed cue.
+        for lane in ("track", "caps"):
+            data[lane] = [r for r in data[lane] if r["source"] == "screen"]
+        if not allow_empty_screen and not data["track"] and not data["caps"]:
+            raise ValueError("未检出可保留的内嵌字幕；仅内嵌模式不会用语音替代。")
     output(data, speech["duration"], dest)
 
 
@@ -77,6 +84,7 @@ INSTRUCTION = (
 逐个判断其作用，最后另输出一行 V 编号 类别：A=值得单独保留的发言，D=已有同义画面对白覆盖，
 M=歌词、配乐、起哄、笑声、听写幻觉或噪声，U=不确定。每个编号各一行，不能自行改编号。
 口语没完全写上屏时用A；简短感叹配字不代表整句，不可用D替代。
+逐句核对开头、后半句及再次发言，前半句有字幕不能判整段D。画面概述或吐槽不算同义对白。
 """
 )
 
@@ -132,6 +140,9 @@ def main():
         "--review", action="store_true", help="send text-only OCR/ASR batches to configured OCR model"
     )
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--screen-only", action="store_true")
+    parser.add_argument("--allow-empty-screen", action="store_true",
+                        help="Allow an empty screen lane when paired with an independent ASR file")
     args = parser.parse_args()
     if args.evidence and args.review:
         parser.error("--evidence reuses existing reviews")
@@ -155,7 +166,7 @@ def main():
                 subprocess.run(cmd, env=env, check=True)
         folder = root / "evidence"
         prepare(prefix, folder, args.review)
-    replay(folder, root / "result")
+    replay(folder, root / "result", screen_only=args.screen_only, allow_empty_screen=args.allow_empty_screen)
 
 
 if __name__ == "__main__":
