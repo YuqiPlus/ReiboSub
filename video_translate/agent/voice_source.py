@@ -47,6 +47,8 @@ def repair_tiny_seams(cues, duration, *, tolerance=.050):
 
 def enabled(state):
     from video_translate.agent import screen_source_policy
+    if state.get("extraction_preference") in {"speech", "screen"}:
+        return state["extraction_preference"] == "speech" and state.get("voice_source_policy_version") == VERSION
     return (state.get('voice_source_policy_version') == VERSION
             and screen_source_policy.enabled(state)
             and screen_source_policy.assessment(state)['status'] == 'not_seen_in_samples')

@@ -65,6 +65,64 @@ def test_existing_clues_recovery_clones_waiting_workspace_and_targets_only_one_c
     assert len(starts)==1
 
 
+def test_reopen_completed_draft_is_scoped_versioned_and_requires_matching_bytes(failed):
+    from video_translate.agent import autonomous as agent
+    session,old,source,target,starts=failed
+    session.status='done'
+    session.result.update(completion_status='completed_with_issues',unresolved_cue_ids=[1],
+                          translated_srt=str(target),source_srt=str(source))
+    state=read_json(old/'state.json')
+    state.update(translation_guidance=[{'cue_id':1,'preferred_zh':'你好'}],
+                 closed_reply_review={'source_srt_sha256':hashlib.sha256(source.read_bytes()).hexdigest(),
+                                      'translated_srt_sha256':hashlib.sha256(target.read_bytes()).hexdigest()})
+    state['verification']={'schema_version':agent.SCHEMA_VERSION,'status':'complete','issues':[{'id':1,'kind':'translation_error'}],
+        'input_fingerprint':hashlib.sha256(source.read_bytes()+b'\0'+target.read_bytes()).hexdigest(),
+        'review_context_fingerprint':agent.review_context_fingerprint(state)}
+    write_json_atomic(old/'state.json',state)
+    for ids in ([True],[2],[1,1]):
+        with pytest.raises(ValueError):web.recover_existing_agent_session(session.id,'translation',draft_cue_ids=ids)
+    edited=old/'edited.srt';edited.write_bytes(target.read_bytes()+b' ')
+    session.result['translated_srt']=str(edited)
+    with pytest.raises(ValueError,match='编辑'):web.recover_existing_agent_session(session.id,'translation',draft_cue_ids=[1])
+    assert not starts and session.status=='done'
+    session.result['translated_srt']=str(target)
+    web.recover_existing_agent_session(session.id,'translation',draft_cue_ids=[1])
+    updated=read_json(Path(session.result['autonomous_workspace'])/'state.json')
+    assert updated['execution_policy']['allowed_repair_cue_ids']==[1]
+    assert updated['translation_guidance']==state['translation_guidance']
+    assert 'closed_reply_review' not in updated and read_json(old/'state.json')==state and len(starts)==1
+
+
+def test_recover_voice_language_reuses_media_and_creates_an_independent_review(failed,monkeypatch):
+    from video_translate.agent.autonomous import ready
+    session,old,source,target,starts=failed
+    session.status='waiting'
+    session.phase='review_glossary'
+    session.payload.update(url='https://www.bilibili.com/video/BV1GJ411x7h7?p=2',
+                           source_language='chinese',target_language='en')
+    media=old/'clip.mp4'
+    media.write_bytes(b'cached-media')
+    state=read_json(old/'state.json')
+    state.update(controller_version=2,screen_source_policy_version=1,voice_source_policy_version=1,
+        probe={'title':'Source episode','duration':60},
+        screen_observations=[{'has_burned_subtitles':False,'frames':[{'time_seconds':t} for t in [2,20,40,55]]}],
+        media=str(media),glossary_review={'human_approved':False,'path':'old glossary'},language='chinese')
+    write_json_atomic(old/'state.json',state)
+    monkeypatch.setattr(web, '_update_task_stage', lambda *a,**kw: True)
+    before=[p.read_bytes() for p in (old/'state.json',source,target)]
+    child=web.recover_existing_agent_session(session.id,'voice_language',source_language='korean',target_language='zh')
+    new_state=read_json(Path(child.result['autonomous_workspace'])/'state.json')
+    assert child.id!=session.id and child.result['task_id']!=session.result['task_id']
+    assert child.payload['source_language']=='korean' and child.payload['target_language']=='zh'
+    assert new_state['media']==str(media) and new_state['sources']=={}
+    assert new_state['execution_policy']['stop_at_glossary'] and 'glossary_review' not in new_state
+    assert [t.name for t in ready(new_state)]==['asr']
+    assert [p.read_bytes() for p in (old/'state.json',source,target)]==before
+    assert session.status=='waiting' and session.payload['target_language']=='en'
+    same=web.recover_existing_agent_session(session.id,'voice_language',source_language='korean',target_language='zh')
+    assert same is child and len(starts)==1
+
+
 def test_legacy_review_conclusion_can_be_closed_only_with_matching_receipt(failed):
     from video_translate.agent import reply_review
     session,old,source,target,starts=failed

@@ -16,6 +16,7 @@ SCOPED = ('verification_only', 'targeted_translation_review',
 
 def enabled(state):
     return (state.get('screen_source_policy_version') == VERSION
+            and state.get("extraction_preference") != "speech"
             and state.get('controller_version', 1) >= 2
             and not any(state.get('execution_policy', {}).get(k) for k in SCOPED))
 
@@ -147,9 +148,23 @@ def role_review_pending(state):
             and not state.get('screen_role_review'))
 
 
+def verified_manual(state, source):
+    ident = state.get("manual_ko_source")
+    return bool(ident and state.get("extraction_preference", "auto") == "auto"
+                and state.get("language") == "korean" and state.get("sources", {}).get(ident) == source
+                and source.get("kind") == "captions" and source.get("manual")
+                and source.get("pipeline") == "manual_ko")
+
+
 def source_allowed(state, source):
     from video_translate.agent import scene_sources, screen_supplement
     check = assessment(state)
+    if verified_manual(state, source):
+        return True
+    if state.get("extraction_preference") == "screen":
+        return check["surveyed"] and check["status"] != "unknown" and source.get("kind") == "ocr"
+    if state.get("extraction_preference") == "speech":
+        return source.get("kind") == "asr"
     if screen_supplement.enabled(state):
         return check['surveyed'] and screen_supplement.source_valid(state, source)
     if scene_sources.needs_review(state):
@@ -193,6 +208,21 @@ def target_matches_screen(state):
 
 
 def block_reason(state, name, args=None):
+    preference = state.get("extraction_preference")
+    if preference in {"screen", "speech"}:
+        if name in {"deliver_target", "inspect_target", "review_target", "captions", "ask_target",
+                    "assemble_scene_source", "assemble_mixed_source", "screen_supplement", "anchor_ocr", "manual_ko"}:
+            return "提取偏好不允许使用外挂或混合底本。"
+        if preference == "speech" and name in {"sample_frames", "analyze_frames", "review_screen_roles",
+                "ocr_trial", "ocr", "refine_screen_ocr", "finalize_screen_ocr", "ocr4", "hybrid23",
+                "check_dialogue", "review_screen_cues", "apply_screen_cue_review"}:
+            return "仅语音模式不采集画面文字。"
+        if preference == "screen" and name in {"asr", "ocr4", "check_dialogue", "align"}:
+            return "仅内嵌模式不允许语音补句或改轴。"
+        if name in {"select_source", "glossary", "translate", "finish"}:
+            ident = (args or {}).get("source_id") if name == "select_source" else state.get("selected")
+            if ident and state.get("sources", {}).get(ident, {}).get("kind") != {"screen":"ocr","speech":"asr"}[preference]:
+                return "原文来源与本次提取偏好不一致。"
     if not enabled(state):
         return None
     args = args or {}
@@ -200,6 +230,10 @@ def block_reason(state, name, args=None):
     if name=='ocr_trial' and text_probe_allowed(state):
         return '画面未确认前只可无遮罩试读原始帧，不能自动排除Logo。' if args.get('use_exclusion') else None
     final_source_tools = {'select_source', 'glossary', 'translate', 'finish', 'deliver_target'}
+    if name in final_source_tools - {"deliver_target"}:
+        ident = args.get("source_id") if name == "select_source" else state.get("selected")
+        if verified_manual(state, state.get("sources", {}).get(ident, {})):
+            return None
     if (check['status']=='present' and role_review_pending(state)
             and name in (final_source_tools-{'deliver_target'})|{'ocr','refine_screen_ocr','finalize_screen_ocr'}):
         return '先用画面用途复核区分作者配字、对白和物品文字，再决定原文路线。'
@@ -244,7 +278,7 @@ def block_reason(state, name, args=None):
                 return '有内嵌字幕时，现成中文必须对照OCR画面原文，而不是用另一份外挂或ASR自证。'
     if check['status']=='not_seen_in_samples':
         from video_translate.agent import link_routing
-        if (link_routing.enabled(state) and state.get("language")=="korean"
+        if (preference != "screen" and link_routing.enabled(state) and state.get("language")=="korean"
                 and name=="select_source" and state.get("sources",{}).get(args.get("source_id"),{}).get("kind")!="asr"):
             return "抽样未见内嵌对白，使用本地语音识别，平台字幕只能作参考。"
         from video_translate.agent import voice_source
@@ -257,14 +291,21 @@ def block_reason(state, name, args=None):
 
 def filter_tools(state, allowed):
     if not enabled(state):
+        if state.get("extraction_preference") == "speech":
+            for name in allowed:
+                if block_reason(state, name):
+                    allowed[name] = False
         return
     for name in list(allowed):
         # Argument-specific checks are repeated at dispatch. Listing this tool
         # only when a valid source exists prevents an impossible planner choice.
         if name in {'select_source', 'review_target'}:
             check = assessment(state)
-            allowed[name] = allowed[name] and check['surveyed'] and check['status'] != 'unknown' and any(
+            allowed[name] = allowed[name] and any(
                 (not block_reason(state, name, {'source_id': ident}) and
-                 (name=='review_target' or source_allowed(state, source))) for ident,source in state.get('sources', {}).items())
+                 ((check['surveyed'] and check['status'] != 'unknown' and
+                   (name=='review_target' or source_allowed(state, source)))
+                  or (name=='select_source' and verified_manual(state, source))))
+                for ident,source in state.get('sources', {}).items())
         elif block_reason(state, name):
             allowed[name] = False

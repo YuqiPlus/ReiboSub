@@ -41,7 +41,8 @@ def format_screen_translation(text: str) -> str:
 
 
 def layered(source: dict) -> bool:
-    return source.get('kind') == 'mixed' or source.get('pipeline') == 'hybrid23'
+    return (source.get('kind') == 'mixed' or source.get('pipeline') == 'hybrid23'
+            or source.get('pipeline') in {'ocr4','anchor_ko','anchor_en','manual_ko'} and 'mixed_provenance' in source)
 
 
 def screen_cue_ids(source: dict) -> set[int]:

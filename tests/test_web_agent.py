@@ -16,6 +16,8 @@ def isolate_agent_task_dir(monkeypatch, tmp_path):
     monkeypatch.setattr(web_agent, "TASK_DIR", tmp_path / "agent_tasks")
     # Integration tests of other stages must not make auxiliary provider calls.
     monkeypatch.setattr(web_agent,'_agent_prepare_glossary_candidates',lambda *a:{'state':'ready','pending':0})
+    # Covers have dedicated retry tests; unrelated workflow tests stay offline.
+    monkeypatch.setattr(web_agent,'_ensure_delivery_thumbnail',lambda *a:{})
 
 
 def test_autonomous_glossary_save_dispatches_back_to_agent_with_reviewed_snapshot(monkeypatch,tmp_path):

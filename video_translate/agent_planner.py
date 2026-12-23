@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from video_translate.video_source import caption_language
+from video_translate.translation_languages import target_track_matches
 
 
 TARGET_CHINESE_PREFIXES = ("zh", "zh-hans", "zh-hant", "zh-cn", "zh-tw", "zh-hk")
@@ -16,7 +17,8 @@ def build_agent_plan(
     embedded_subtitle_hint: str = "unknown",
 ) -> dict[str, Any]:
     normalized = [_normalize_caption(item) for item in captions if isinstance(item, dict)]
-    target_caption = _find_caption(normalized, target_language, kind="manual")
+    target_caption = next((c for c in normalized if c['kind']=='manual'
+                           and target_track_matches(c['lang'],target_language)),None)
     if target_caption:
         return _plan(
             route="download_target_subtitle",

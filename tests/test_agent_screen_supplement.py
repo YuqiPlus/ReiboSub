@@ -54,6 +54,34 @@ def test_ocr_remains_primary_for_actual_embedded_dialogue(tmp_path):
     assert 'review_screen_roles' in names and 'ocr' not in names
 
 
+@pytest.mark.parametrize("preference", ["auto","speech","screen"])
+def test_preference_with_only_caption_samples(tmp_path, preference):
+    from video_translate.agent import link_routing
+    s=state(tmp_path)
+    if preference == "speech":
+        for k in ("frames","vision","screen_observations","screen_role_review"):
+            s.pop(k)
+    s.update(extraction_preference=preference,link_routing_version=link_routing.VERSION,
+             captions=[dict(kind="manual",lang="zh")])
+    tools={t.name for t in autonomous.ready(s)}
+    choice=link_routing.call(s, tools)
+    if preference == "auto":
+        assert choice["tool"] == "inspect_target"
+        s["target_caption_checks"]={"0":{"status":"rejected"}}
+        choice=link_routing.call(s, {t.name for t in autonomous.ready(s)})
+    assert choice["tool"] == ("asr" if preference=="speech" else "hybrid23")
+    if preference=="auto":
+        s["counts"]["hybrid23"]=1
+        assert autonomous.supplementary_progress_call(s,{t.name for t in autonomous.ready(s)})["tool"]=="asr"
+        s["sources"]["ocr_1"]=dict(kind="ocr",pipeline="hybrid23")
+        s["ocr_refined"]="ocr_1"
+        assert not screen_supplement.enabled(s)
+        assert link_routing.call(s,{t.name for t in autonomous.ready(s)})["tool"]=="select_source"
+    else:
+        assert not tools.intersection({"inspect_target","captions","deliver_target","anchor_ocr"})
+        assert ("asr" in tools) == (preference=="speech")
+
+
 def test_supplement_only_routes_to_local_multilingual_first(tmp_path):
     s=state(tmp_path)
     s['counts']={'ocr':1,'refine_screen_ocr':2}

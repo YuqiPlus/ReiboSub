@@ -102,6 +102,54 @@ def source_context(state, cue_id):
             'local_asr_candidates':audio[-4:]+list(scoped.values())[-4:],'recorded_visual_observations':visual[-4:]}
 
 
+def collect_evidence(runtime, ids, screen_ids):
+    """Only inspect authorized cues. Reuse successful observations across retries."""
+    from uuid import uuid4
+    from video_translate.agent import screen_cue_review, mixed_source
+    from video_translate.jobs.models import JobCancelled
+    from video_translate.subtitle.srt import read_srt
+    s=runtime.state
+    source=runtime.selected()
+    duration=s.get('probe',{}).get('duration')
+    media=s.get('media')
+    if not media or not Path(media).is_file() or not isinstance(duration,(int,float)) or duration<=0:
+        return None
+    cues={c.index:c for c in read_srt(Path(source['path']))}
+    overlays=set(mixed_source.overlay_only_ids(cues.values())) | set(screen_ids)
+    readings=s.setdefault('translation_frame_readings',{})
+    digest=sha(source['path'])
+    evidence=[]
+    for i in ids:
+        cue=cues[i]
+        context=source_context(s,i)
+        errors={}
+        confirmed=any(row.get('preferred_zh') for row in guidance(s,i))
+        if (i in overlays or source.get('kind') in {'ocr','mixed'}) and hasattr(runtime.app,'ocr_preview_frame'):
+            key=f'{digest}:{i}'
+            try:
+                if key not in readings:
+                    readings[key]=screen_cue_review.read_for_translation(cue,media,duration,
+                        runtime.root/f'cue-frames-{i}-{uuid4().hex[:10]}',extract=runtime.app.ocr_preview_frame)
+                    runtime.save()
+                context['frame_readings']=readings[key]
+            except JobCancelled:raise
+            except (RuntimeError,OSError,ValueError,TypeError,KeyError) as exc:
+                errors['frames']=type(exc).__name__
+        if (not confirmed and i not in overlays and not context['local_asr_candidates']
+                and 0<=cue.start<cue.end<=duration and cue.end-cue.start<=20
+                and s.get('language') not in {None,'auto'} and hasattr(runtime.app,'start_job')):
+            try:
+                runtime.transcribe_clip({'start':max(0,cue.start-1),'end':min(duration,cue.end+1)})
+                context['local_asr_candidates']=source_context(s,i)['local_asr_candidates']
+                runtime.save()
+            except JobCancelled:raise
+            except (RuntimeError,OSError,ValueError,TypeError,KeyError) as exc:
+                errors['audio']=type(exc).__name__
+        if errors:context['unavailable']=errors
+        evidence.append(context)
+    return evidence[0] if len(evidence)==1 else {'cues':evidence}
+
+
 def record(state, result):
     pending = state.get('pending_reply_review')
     if not pending:

@@ -40,6 +40,23 @@ def test_review_supplies_image_bytes_and_only_cleans_two_frame_agreement(tmp_pat
     with pytest.raises(ValueError,match='版本已变化'):visual.apply(final,[result],tmp_path/'bad.srt')
 
 
+def test_independent_translation_reading_does_not_leak_ocr_or_pick_another_cue(tmp_path):
+    cue=SubtitleCue(3,4,6,'OCR-bad')
+    def extract(p):
+        assert not p['analyze_ocr'] and 4<=p['time_seconds']<6
+        return {'time_seconds':p['time_seconds'],'image_data_url':'data:image/jpeg;base64,YQ=='}
+    def request(content):
+        assert 'OCR-bad' not in str(content)
+        assert sum(c['type']=='image_url' for c in content)==2
+        return json.dumps({'readings':[{'frame_id':0,'text':'오'},{'frame_id':1,'text':'오늘'}]}),'test'
+    result=visual.read_for_translation(cue,'video',10,tmp_path/'frames',extract=extract,request=request)
+    assert [f['text'] for f in result['frames']]==['오','오늘']
+    assert result['frames'][1]['time_seconds']>5.5
+    with pytest.raises(ValueError):
+        visual.read_for_translation(cue,'video',10,tmp_path/'bad',extract=extract,
+            request=lambda c:('{"readings":[{"frame_id":1,"text":"x"},{"frame_id":0,"text":"y"}]}','test'))
+
+
 def test_single_frame_or_protected_overlap_never_authorizes_deletion():
     cues=[SubtitleCue(1,0,2,'잘 가요\n팀 이름')]
     frames=[{'frame_id':i,'cue_id':1,'sha256':str(i)} for i in range(2)]
@@ -59,5 +76,16 @@ def test_repeated_text_is_a_hint_not_permission():
 
 
 def test_removing_all_object_text_does_not_leave_stray_punctuation():
+    assert visual.clean_text('[진짜 자막]\n[ABCD]', ['ABCD'])=='[진짜 자막]'
     assert visual.clean_text('첫번째, 두번째',['첫번째','두번째'])==''
     assert visual.clean_text('말: [웃음 물체]대화',['물체'])=='말: [웃음]대화'
+
+
+def test_neighboring_variants_require_fresh_frames_and_respect_author():
+    rows=[dict(index=i,text=text,start=i,end=i+1) for i,text in enumerate(
+        ['BRNO','BRND','[BRN0]','[한국어]','BRAND','매장'],1)]
+    rows.append(dict(index=7,text='BRND',start=50,end=51))
+    reports=[{'findings':[dict(cue_id=2,object_quotes=['BRND'],
+              object_evidence=[dict(quote='BRND',seen_text='BRAND')])]}]
+    assert visual.neighboring_candidates(rows,reports,excluded={5})==[1,3]
+    assert visual.neighboring_candidates(rows,[])==[]

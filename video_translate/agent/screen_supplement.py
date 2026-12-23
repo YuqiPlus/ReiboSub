@@ -32,6 +32,8 @@ PROMPT = """只核查给定原帧中作者叠加的有意义配字，不翻译�
 def enabled(state):
     from video_translate.agent import screen_source_policy
     return (screen_source_policy.enabled(state)
+            and state.get("extraction_preference") != "screen"
+            and state.get("sources", {}).get(state.get("ocr_refined"), {}).get("pipeline") != "hybrid23"
             and bool(state.get('scene_source_policy_version'))
             and not state.get('scene_reviews')
             and not state.get('execution_policy', {}).get('reuse_scene_evidence')

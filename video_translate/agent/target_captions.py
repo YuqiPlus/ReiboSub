@@ -6,19 +6,20 @@ import math
 from pathlib import Path
 
 from video_translate.subtitle.srt import read_srt
+from video_translate.translation_languages import generated_target_text, target_language_code, target_track_matches
 
 
 def candidate_indexes(state):
+    if state.get('extraction_preference') in ('screen', 'speech'):
+        return []  # An existing translation cannot prove a screen-only or audio-only origin.
     policy=state.get('execution_policy',{})
     if any(policy.get(key) for key in ('verification_only','targeted_translation_review','continue_existing_translation','reuse_existing_source')):
         return []  # Explicitly scoped recovery must not change its inputs/goal.
     if state.get('translated') or state.get('target_route_choice')=='translate_from_source':return []
-    wanted=state.get('target_language','zh').lower().replace('_','-')
-    def matches(language):
-        language=language.lower().replace('_','-')
-        return language.split('-')[0]=='zh' if wanted in {'zh','zho','chi','cn'} else language.split('-')[0]==wanted.split('-')[0]
-    indexes=[i for i,c in enumerate(state.get('captions',[])) if c.get('kind')=='manual' and matches(c.get('lang',''))]
-    # Prefer simplified/generic Chinese over traditional when the requested goal is zh.
+    wanted=target_language_code(state.get('target_language'))
+    indexes=[i for i,c in enumerate(state.get('captions',[]))
+             if c.get('kind')=='manual' and target_track_matches(c.get('lang',''),wanted)]
+    # Prefer explicit script labels before generic Chinese.
     rank={'zh-hans':0,'zh-cn':1,'zh':2,'zh-sg':3,'zh-hant':4,'zh-tw':5,'zh-hk':6}
     return sorted(indexes,key=lambda i:(rank.get(state['captions'][i]['lang'].lower(),7),i))[:3]
 
@@ -35,7 +36,6 @@ def route(state):
 
 
 def assess(path,duration=None,target_language='zh'):
-    from video_translate.translation_languages import target_language_code
     target_language=target_language_code(target_language)
     path=Path(path)
     report={'path':str(path),'sha256':hashlib.sha256(path.read_bytes()).hexdigest(),'status':'rejected','issues':[]}
@@ -57,12 +57,15 @@ def assess(path,duration=None,target_language='zh'):
     report['target_language']=target_language
     script_counts={
         'zh':chinese,
+        'zh-hant':chinese,
         'en':sum(('a'<=c.lower()<='z') for c in text),
         'ko':sum('\uac00'<=c<='\ud7a3' or '\u1100'<=c<='\u11ff' for c in text),
         'ja':sum('\u3040'<=c<='\u30ff' for c in text),
     }
     target_chars=script_counts[target_language]
     report['target_script_characters']=target_chars
+    if target_language in {'zh','zh-hant'} and chinese and generated_target_text(text,target_language)!=text:
+        return {**report,'issues':['现成字幕的简繁字形与所选目标不同，不能原样交付']}
     if letters>40 and target_chars==0 and target_language!='ja':
         return {**report,'issues':['字幕正文未见所选目标语言的基本文字特征，不能直接交付']}
     warnings=[]

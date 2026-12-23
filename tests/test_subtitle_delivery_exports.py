@@ -66,11 +66,70 @@ def test_completion_publishes_srt_and_bcc_to_assets_without_download_or_inferenc
     binding, files = task_subtitle_links(task, task_dir=source.parent, media_root=project.parent, validate_path=web._ensure_under_root)
     assert binding == str(project)
     assert {Path(f['path']).suffix for f in files} == {'.srt', '.bcc'}
+    assert not session.result['playback_ass'] and not session.result['playback_srt']
     assert all(Path(f['path']).parent == project for f in files)
     assert source.read_bytes() == before
     sidecar = Path(session.result['translated_sidecar'])
     assert sidecar.parent == project and sidecar.read_bytes() == before
     assert Path(session.result['bcc_sidecar']).parent == project
+
+
+def test_failed_layout_keeps_clean_delivery_and_warns(delivery):
+    web, session, source, _, _ = delivery
+    source.write_text('1\n00:00:00,000 --> 00:00:02,000\nHello\n\n2\n00:00:01,000 --> 00:00:03,000\nWorld\n')
+    session.payload['target_language'] = 'en'
+    web._agent_done(session.id, {'translated_srt': str(source)})
+    assert session.status == 'done' and not session.result['playback_ass']
+    assert '稳定排版失败' in session.result['playback_warning']
+    assert Path(session.result['translated_sidecar']).read_bytes() == source.read_bytes()
+
+
+def test_layered_playback_is_automatic_repairable_and_does_not_pollute_edit_or_bcc(delivery):
+    from video_translate.agent.stable_lanes import FILLER
+    web, session, source, project, _ = delivery
+    raw = '1\n00:00:00,000 --> 00:00:01,000\n[看表]\n\n2\n00:00:01,000 --> 00:00:02,000\n[看表]\n你好\n'
+    source.write_text(raw)
+    web._agent_done(session.id, {'translated_srt': str(source)})
+    result = session.result
+    stable = Path(result['translated_sidecar'])
+    fixed = Path(result['playback_ass'])
+    assert stable == project/'video.zh.srt'
+    assert list(project.glob('*.srt')) == [stable]
+    assert not result['playback_srt']
+    assert FILLER in stable.read_text()
+    assert fixed.read_text().count('[看表]') == 1
+    assert web._read_task('task-one')['stages']['translate']['translated_sidecar'] == str(stable)
+    assert web.repair_agent_delivery(session.id)['playback_ass'] == str(fixed)
+    assert raw == source.read_text()
+    assert FILLER not in json.loads(Path(result['bcc_sidecar']).read_text())['body'][0]['content']
+    editable = web.read_subtitle_file({'path': str(stable)})['cues']
+    assert editable[0]['text'] == '[看表]'
+    web.write_subtitle_file({'path': str(stable), 'cues': editable, 'overwrite': True})
+    assert FILLER in stable.read_text()
+    stable.write_text('edited')
+    assert web.repair_agent_delivery(session.id)['translated_sidecar'] != str(stable)
+    assert stable.read_text() == 'edited'
+
+
+def test_multiline_with_no_displaced_lines_only_exports_one_reordered_srt(delivery):
+    web, session, source, project, config = delivery
+    config.write_text('delivery:\n  youtube_bcc: false\n')
+    raw = '1\n00:00:00,000 --> 00:00:01,000\n你好\n[出场]\n\n2\n00:00:01,000 --> 00:00:02,000\n[出场]\n谢谢\n'
+    source.write_text(raw)
+    web._agent_done(session.id, {'translated_srt': str(source)})
+    assert [p.name for p in project.glob('*.srt')] == ['video.zh.srt']
+    assert not list(project.glob('*.ass')) and not list(project.glob('*.bcc'))
+    assert '[出场]\n你好' in (project/'video.zh.srt').read_text(encoding='utf-8-sig')
+    assert source.read_text() == raw
+    assert not session.result['playback_ass'] and not session.result['playback_srt']
+
+
+def test_removed_playback_files_are_not_offered_or_erased_from_history(delivery):
+    web, session, _, project, _ = delivery
+    stored = dict(playback_ass=str(project/'missing.ass'), playback_srt=str(project/'missing.srt'))
+    public = web._with_glossary_status(dict(status='done',result=stored))['result']
+    assert not public['playback_ass'] and not public['playback_srt']
+    assert stored['playback_ass'] and stored['playback_srt']
 
 
 def test_copy_keeps_old_files_and_original_task_versions(tmp_path):
@@ -96,6 +155,7 @@ def test_unverified_conclusion_is_terminal_but_draft_named_and_never_replaces_fi
         'review_passed':False,'unresolved_cue_ids':[83],'unresolved_issues':[{'id':83,'kind':'semantic_uncertain'}],
         'quality_warning':'第83条未核准，任务已结束，草稿保留。'})
     assert session.status=='done' and session.question=={} and session.result['review_passed'] is False
+    assert not session.result['playback_ass']
     assert final.read_text()=='previous verified version'
     assert Path(session.result['translated_sidecar']).name=='video.zh.draft.srt'
     assert Path(session.result['bcc_sidecar']).name=='video.zh.draft.bcc'

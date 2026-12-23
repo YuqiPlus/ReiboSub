@@ -40,7 +40,8 @@ def test_mixed_program_expands_even_if_initial_dialogue_matches(monkeypatch):
     assert result["route"] == "hybrid23" and result["matched"] == 4 and result["voiced"] == 12
 
 
-def test_queued_hybrid_worker_and_fresh_outputs(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", ["legacy", "screen", "paired"])
+def test_queued_hybrid_worker_and_fresh_outputs(tmp_path, monkeypatch, mode):
     video = tmp_path / "input.mp4"
     video.touch()
     worker = tmp_path / "job" / "hybrid23"
@@ -61,8 +62,10 @@ def test_queued_hybrid_worker_and_fresh_outputs(tmp_path, monkeypatch):
         assert job_id == "job"
         module = args[3].split(".")[-1]
         calls.append(module)
-        assert bool(env_overrides.get("REIBOSUB_LOCAL_ASR_JOB")) == (module in {"speech", "turns", "overlap"})
+        assert bool(env_overrides.get("REIBOSUB_LOCAL_ASR_JOB")) == (module in {"speech", "turns", "overlap", "asr310"})
         if module == "scan":
+            assert "--mask-logos" in args
+            (worker / "raw.overlays.json").write_text("[]")
             samples = [
                 [t, [[[0, 0, 80, 30], "광고", 1], [[350, 400, 600, 450], "안녕하세요", 1]]]
                 for t in [0, 250, 500, 750]
@@ -70,15 +73,31 @@ def test_queued_hybrid_worker_and_fresh_outputs(tmp_path, monkeypatch):
             (worker / "raw.jsonl").write_text("".join(json.dumps(s) + "\n" for s in samples))
         if module == "hybrid1":
             assert "--review" in args and Path(args[args.index("--raw") + 1]) == worker / "raw"
+            assert ("--screen-only" in args) == (mode != "legacy")
             draft = Path(args[args.index("--out") + 1]) / "result"
             draft.mkdir(parents=True)
+            (draft.parent / "evidence").mkdir()
+            (draft.parent / "evidence/speech.json").write_text(json.dumps(
+                {"wh": [], "q": [], "turns": [], "duration": 1000}))
             (draft / "tracks.json").write_text("{}")
             (draft / "play.ko.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\n안녕하세요\n\n")
         if module == "hybrid23":
-            assert "--review" in args and args[args.index("--max-calls") + 1] == "30"
+            assert ("--screen-only" in args) == (mode != "legacy")
+            assert ("--scene-coverage" in args) == (mode == "legacy")
+            assert Path(args[args.index("--overlays") + 1]) == worker / "raw.overlays.json"
+            assert Path(args[args.index("--speech") + 1]) == worker / "draft/evidence/speech.json"
+            assert "--review" in args and "--review-roles" in args
+            assert "--max-calls" not in args
             audit = json.loads(Path(args[args.index("--audit") + 1]).read_bytes())
             assert [v["text"] for v in audit.values()] == ["광고"]
             main([arg for arg in args[4:] if arg != "--review"])  # real CLI, no network
+        if module == "asr310":
+            dest = Path(args[args.index("--output-dir")+1])
+            dest.mkdir()
+            (dest/"source.asr310.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\n안녕하세요\n\n")
+        if module == "pair":
+            from video_translate.hybrid23.pair import main as merge
+            merge(args[4:])
 
     app = SimpleNamespace(
         JOB_DIR=tmp_path,
@@ -92,6 +111,8 @@ def test_queued_hybrid_worker_and_fresh_outputs(tmp_path, monkeypatch):
     )
     payload = {
         "input_video": str(video),
+        "use_asr310": mode != "legacy",
+        "screen_only": mode == "screen",
         "screen_role_review": {
             "reviewed_frame_times": [0.25],
             "rejected_proposals": [
@@ -100,7 +121,10 @@ def test_queued_hybrid_worker_and_fresh_outputs(tmp_path, monkeypatch):
         },
     }
     result = runner.launch(payload, app)
-    assert calls == [*commands, "hybrid1", "hybrid23"]
+    assert calls == [*commands, "hybrid1", "hybrid23"] + (["asr310", "pair"] if mode == "paired" else [])
+    if mode == "paired":
+        assert result["dialogue_coverage"] == {"covered": 1}
+        assert Path(result["asr310_srt"]).is_file() and Path(result["screen_trace"]).is_file()
     assert Path(result["source_srt"]) == worker / "result/play.ko.srt"
     assert read_srt(Path(result["play_srt"]))[0].text == "안녕하세요"
     assert Path(result["trace"]).is_file()

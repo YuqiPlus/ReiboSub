@@ -67,6 +67,8 @@ def cluttered_dialogue(state):
 
 
 def route_needed(state):
+    if state.get("extraction_preference") in {"speech", "screen"}:
+        return False
     from video_translate.agent import screen_supplement
     if screen_supplement.enabled(state):
         return False

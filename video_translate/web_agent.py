@@ -25,6 +25,7 @@ from dataclasses import replace
 from difflib import SequenceMatcher
 from email.parser import BytesParser
 from email.policy import default as email_default_policy
+from functools import lru_cache
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -73,6 +74,8 @@ from video_translate.languages import (
 )
 from video_translate.models import SubtitleCue, TextTrack, TrackKind
 from video_translate.jobs import Job, JobCancelled, JobService
+from video_translate import download_batches
+from video_translate import glossary_memory, ocr_corrections
 from video_translate.ocr.extractor import ExtractConfig, _load_paddle_ocr, _ocr_frame
 from video_translate.ocr.llm_refine import (
     OCRRefinementConfig,
@@ -201,6 +204,7 @@ _JOBS: dict[str, Job] = {}
 _AGENT_SESSIONS: dict[str, AgentSession] = {}
 _LOCK = threading.Lock()
 _ISSUE_REVIEW_LOCKS: dict[str, threading.Lock] = {}
+_SEGMENT_REPLAY_LOCK = threading.Lock()
 _TASK_FILE_LOCK = threading.RLock()
 _AGENT_TRANSLATION_START_LOCK = threading.RLock()
 _YOUTUBE_PROJECT_BIND_LOCK = threading.RLock()
@@ -232,6 +236,10 @@ def serve(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> None:
         # second instance must fail here without marking the live instance's
         # tasks as interrupted.
         _reconcile_interrupted_agent_tasks()
+        try:
+            _import_glossary_memory()
+        except Exception as exc:
+            print("Glossary memory import deferred:", type(exc).__name__, flush=True)
         print(f"ReiboSub UI listening on {host}:{port}", flush=True)
         for url in _browse_urls(host, port):
             print(f"  {url}", flush=True)
@@ -370,6 +378,9 @@ def probe_video(
         "normalized_url": normalized_url,
         "source_type": video_platform(normalized_url),
         "video_id": video_id(normalized_url),
+        "channel_id": str(info.get("channel_id") or info.get("uploader_id") or ""),
+        "channel_name": str(info.get("channel") or info.get("uploader") or "")[:120],
+        "description_excerpt": str(info.get("description") or "")[:600],
         "part": video_part(normalized_url),
         "subtitles": subtitles,
         "recommendation": recommendation,
@@ -913,6 +924,8 @@ def list_jobs() -> list[dict[str, Any]]:
 def start_agent_session(payload: dict[str, Any], *, prepared_task: dict[str, Any] | None = None) -> AgentSession:
     if payload.get('agent_mode') not in {None,'','autonomous','workflow'}:
         raise ValueError('不支持的Agent模式')
+    if payload.get('segmented_experiment') or payload.get('segment_parent_task_id'):
+        raise ValueError('请从已有任务的「分段重跑」入口启动实验')
     normalized_payload = dict(payload)
     # Saved/prepared tasks without this field predate multilingual delivery.
     # Only genuinely new tasks receive platform defaults.
@@ -920,9 +933,13 @@ def start_agent_session(payload: dict[str, Any], *, prepared_task: dict[str, Any
     if origin and normalized_payload.get("agent_mode")=="autonomous":
         from video_translate.agent.link_routing import VERSION
         normalized_payload["link_routing_version"]=VERSION
+        preference = payload.get("extraction_preference", "auto")
+        if preference not in ("auto", "screen", "speech"):
+            raise ValueError("字幕提取偏好必须为 auto、screen 或 speech")
+        normalized_payload["extraction_preference"] = preference
+        from video_translate.asr310 import installed
+        normalized_payload["korean_voice_pipeline"]="asr310" if installed() else "asr22"
     normalized_payload['target_language'] = target_language_code(payload.get('target_language') or ('zh' if prepared_task else default_translation_target(origin)))
-    if not payload.get('source_language') and not prepared_task and video_platform(origin) == 'bilibili':
-        normalized_payload['source_language'] = 'chinese'
     normalized_payload["source_language"] = normalize_source_language(normalized_payload.get("source_language") or "auto")
     normalized_payload["ocr_language"] = normalize_source_language(normalized_payload.get("ocr_language") or "auto")
     requested_pipeline_version = normalized_payload.get("ocr_pipeline_version")
@@ -978,15 +995,51 @@ def list_agent_sessions() -> list[dict[str, Any]]:
     with _LOCK:
         sessions = sorted(_AGENT_SESSIONS.values(), key=lambda item: item.created_at, reverse=True)
         snapshots=[session.to_dict() for session in sessions]
-    return [_present_agent_session(data) for data in snapshots]
+    return [_with_glossary_status(data) for data in snapshots]
 
 
-def _present_agent_session(data):
+@lru_cache(maxsize=256)
+def _glossary_summary_for_file(path,mtime_ns,size):
+    return _glossary_review_summary(_glossary_items(_load_yaml_file(Path(path))))
+
+
+def _available_delivery(data):
+    """Do not advertise removed library copies. Keep the saved history unchanged."""
+    visible = dict(data)
+    for key in ('playback_srt', 'playback_ass', 'translated_sidecar'):
+        if visible.get(key) and not Path(visible[key]).is_file():
+            visible[key] = ''
+    return visible
+
+
+def _with_glossary_status(data):
+    result=data.get('result') or {}
+    if result and data.get('status') == 'done':
+        result = _available_delivery(result)
+        data = {**data, 'result': result}
+    if (data.get('status')=='done' and result.get('completion_status')=='review_passed'
+            and result.get('review_passed') and not result.get('unresolved_cue_ids')):
+        # The most recent model plan can predate a deterministic human reply
+        # or recovery. Keep it in the audit, never as the current verdict.
+        local=result.get('local_translation_review') or {}
+        decision={'tool':'finish','summary':'本轮复核已通过，字幕已另存。','plan':[],'unknowns':[],
+                  'reason':f'本轮局部修改 {len(local.get("changed_ids",[]))} 条，没有未确认项。',
+                  'next_check':'已完成','evidence_refs':[]}
+        data={**data,'result':{**result,'autonomous_decision':decision}}
     if data.get('question',{}).get('kind')=='autonomous_question':
         from video_translate.agent.subtitle_questions import clean
         data={**data,'question':clean(data['question'],data.get('result',{}).get('autonomous_verification'))}
-    return data
-
+    from video_translate.agent.review_status import glossary_path,describe
+    path=glossary_path(data);info={}
+    if path:
+        try:
+            resolved=_resolve_project_path(path);_ensure_under_root(resolved);_ensure_web_readable(resolved)
+            stamp=resolved.stat()
+            info={'exists':True,'summary':_glossary_summary_for_file(str(resolved),stamp.st_mtime_ns,stamp.st_size)}
+        except (OSError,ValueError,yaml.YAMLError):info={'exists':False}
+    archived = data.get('workflow_status') == 'archived' or data.get('status') == 'archived' or data.get('result', {}).get('task_archived') is True
+    return {**data,'is_archived':archived,'glossary_review_status':describe(data,info),
+            **({'retryable':False,'cancellable':False} if archived else {})}
 
 
 def list_agent_tasks() -> list[dict[str, Any]]:
@@ -1004,6 +1057,61 @@ def get_agent_task(task_id: str) -> dict[str, Any] | None:
     return _task_to_dict(path)
 
 
+def start_segmented_agent_task(task_id: str) -> AgentSession:
+    """Make an independent run from this task's local, previously checked evidence."""
+    from video_translate.agent import autonomous, decisions, segment_replay
+    from video_translate.asr_review_web import write_json_atomic
+
+    with _SEGMENT_REPLAY_LOCK:
+        original=_read_task(task_id)
+        _require_unarchived_task(original)
+        if not segment_replay.available(JOB_DIR,original):
+            raise ValueError('此任务没有已核查的分段取证记录，请不要用普通重跑代替。')
+        with _LOCK:
+            active=next((s for s in _AGENT_SESSIONS.values() if s.payload.get('segmented_experiment')
+                         and s.payload.get('segment_parent_task_id')==task_id and s.status in {'running','waiting'}),None)
+        if active:return active
+        raw=_task_stage_value(original,'probe','input_video') or _task_stage_value(original,'translate','input_video')
+        if not raw:raise ValueError('原任务没有已下载视频；本实验不会重新下载')
+        video=Path(raw).resolve();_ensure_under_root(video)
+        if not video.is_file():raise ValueError('原任务视频文件不存在；未创建实验任务')
+        plan,evidence=segment_replay.load(JOB_DIR,ROOT,original,video=video)
+        segment_replay.resolve(plan,evidence)  # Fail before creating a task if the evidence is invalid.
+        title=f"{original.get('title') or video.stem} · 分段实验"
+        url=normalize_video_url(original['url'])
+        language=normalize_source_language(original.get('payload',{}).get('source_language') or 'auto')
+        target=target_language_code(original.get('payload',{}).get('target_language') or 'zh')
+        payload={'url':url,'source_language':language,'target_language':target,'agent_mode':'autonomous',
+                 'segmented_experiment':True,'segment_parent_task_id':task_id,'embedded_subtitle_goal':'auto',
+                 'ocr_pipeline_version':'v3','ocr_extraction_mode':'region_v3','ocr_language':'auto'}
+        session=AgentSession(id=uuid.uuid4().hex[:12],payload=payload)
+        task=_ensure_agent_task(normalized_url=url,title=title,payload=payload,isolated_segment_id=session.id)
+        workspace=Path(task['task_dir'])/'.work'/session.id/'autonomous'
+        path,audit,report=segment_replay.build(plan,evidence,workspace)
+        probe={'normalized_url':url,'title':title,'duration':plan['duration'],'source_type':video_platform(url),'subtitles':[]}
+        receipt={'tool':'replay_segment_evidence','status':'done','reason':'复用已核查的画面和局部语音证据，分段组装新底本；未重新下载或重跑整片识别。',
+                 'result':{'cue_count':report['cue_count'],'screen_count':len(report['screen_cue_ids']),
+                           'speech_count':report['speech_count'],'uncertain_spans':report['uncertain_spans']}}
+        state={'version':1,'controller_version':decisions.VERSION,'segmented_experiment':True,'counts':{},'events':[receipt],
+               'selected':'segmented_1','sources':{'segmented_1':{'kind':'mixed','path':str(path),
+                    'mixed_provenance':{'screen_cue_ids':report['screen_cue_ids']},'segment_audit':str(audit)}},
+               'captions':[],'language':language,'target_language':target,'evidence':{},'user_clues':[],'user_confirmations':{},
+               'probe':probe,'media':str(video),'project_dir':str(video.parent),
+               'execution_policy':{'reuse_existing_source':True,'source_sha256':report['source_sha256'],'stop_at_glossary':True},
+               'segment_report':str(audit),'segment_uncertain_spans':report['uncertain_spans']}
+        write_json_atomic(workspace/'state.json',state)
+        session.result.update(task_id=task['id'],task_dir=task['task_dir'],run_generation=task['run_generation'],
+                              title=title,normalized_url=url,source_type=video_platform(url),probe=probe,
+                              source_kind='mixed',source_srt=str(path),segment_report=str(audit),input_video=str(video),
+                              project_dir=str(video.parent),autonomous_workspace=str(workspace),
+                              segment_uncertain_spans=report['uncertain_spans'],autonomous_actions=[receipt])
+        _update_task_stage(task['id'],'probe','done',current_stage='autonomous_running',expected_generation=task['run_generation'],
+                           autonomous_workspace=str(workspace),input_video=str(video),project_dir=str(video.parent),segment_report=str(audit))
+        with _LOCK:_AGENT_SESSIONS[session.id]=session
+        _run_agent_async(session.id,lambda item:autonomous.run(item,sys.modules[__name__]))
+    return session
+
+
 def continue_agent_task(task_id: str) -> AgentSession:
     task = _read_task(task_id)
     _require_unarchived_task(task)
@@ -1011,6 +1119,10 @@ def continue_agent_task(task_id: str) -> AgentSession:
         with _LOCK:
             related=[s for s in _AGENT_SESSIONS.values() if s.result.get('task_id')==task_id and _session_run_generation(s)==int(task.get('run_generation') or 0)]
         latest=max(related,key=lambda s:s.updated_at,default=None)
+        if latest and latest.status == 'waiting' and latest.phase == 'autonomous_checkpoint':
+            return latest
+        if task.get('payload',{}).get('segmented_experiment') and latest and latest.status in {'running','waiting'}:
+            return latest
         if latest and ((latest.status=='waiting' and latest.question.get('kind') in {'autonomous_review_result','autonomous_issue_review'})
                        or (latest.status=='done' and latest.result.get('completion_status') in {'completed_with_issues','completed_manually'})):
             return latest
@@ -1061,11 +1173,6 @@ def _restore_issue_review_session(task: dict[str, Any]) -> AgentSession:
         value=task.get(key,_task_stage_value(task,'translate',key))
         if value is not None:result[key]=value
     if exports:result.update({k:exports[k] for k in ('original_source_srt','delivery_cue_count','skipped_cue_ids') if k in exports})
-    if ended:
-        for field in ('translated_bcc','bcc_export','subtitle_saved','subtitle_library_linked','translated_sidecar',
-                      'source_sidecar','bcc_sidecar','thumbnail_path','thumbnail_warning','subtitle_delivery_warning'):
-            value=_task_stage_value(task,'translate',field)
-            if value is not None:result[field]=value
     if state.get('human_reply_reviews'):result['human_reply_review']=state['human_reply_reviews'][-1]
     session=AgentSession(id=uuid.uuid4().hex[:12],payload=dict(task.get('payload') or {}),status='done' if ended else 'waiting',
         phase='done' if ended else 'autonomous_issue_review',result=result,
@@ -1076,6 +1183,9 @@ def _restore_issue_review_session(task: dict[str, Any]) -> AgentSession:
 
 def restart_agent_task(task_id: str) -> AgentSession:
     task = _read_task(task_id)
+    _require_unarchived_task(task)
+    if task.get('payload',{}).get('segmented_experiment'):
+        raise ValueError('请从原任务的「分段重跑」另开实验，避免把实验版本改跑成普通路线。')
     safe_task_id = str(task.get("id") or Path(str(task_id)).name)
     payload = dict(task.get("payload") if isinstance(task.get("payload"), dict) else {})
     url = str(task.get("url") or payload.get("url") or "").strip()
@@ -1185,6 +1295,7 @@ def _start_agent_translation(
         raise KeyError("agent task not found for glossary")
     with _AGENT_TRANSLATION_START_LOCK:
         task = _read_task(task_id)
+        _require_unarchived_task(task)
         run_generation = int(task.get("run_generation") or 0)
         autonomous=task.get('payload',{}).get('agent_mode')=='autonomous'
         if use_glossary is None:
@@ -1220,6 +1331,13 @@ def _start_agent_translation(
             if not glossary_file.is_file():
                 raise RuntimeError("Glossary 文件不存在，无法继续翻译")
             glossary_bytes = glossary_file.read_bytes()
+            review_data = _load_yaml_file(glossary_file)
+            if ocr_corrections.edits(review_data):
+                if autonomous:
+                    ocr_corrections.edits(review_data, _cue_texts_by_id(Path(source_srt)), allow_applied=True)
+                else:
+                    source_srt = str(ocr_corrections.corrected_copy(source_srt, review_data, _agent_workspace(session)))
+                    _agent_update_result(session.id, {"source_srt": source_srt})
             glossary_digest = hashlib.sha256(glossary_bytes).hexdigest()
             snapshot = _agent_workspace(session) / f"glossary.{attempt_id}.yaml"
             snapshot.write_bytes(glossary_bytes)
@@ -1255,6 +1373,11 @@ def _start_agent_translation(
                 current.result["run_generation"] = run_generation
                 current.updated_at = time.time()
                 session = current
+        if use_glossary:
+            try:
+                _import_glossary_memory(session)
+            except Exception as exc:
+                _agent_log(session.id, f"术语记忆暂未同步，已保留审核快照：{type(exc).__name__}")
         if autonomous:
             from video_translate.agent.autonomous import resume_after_glossary
             _run_agent_async(session.id,lambda item:resume_after_glossary(item,sys.modules[__name__]))
@@ -1357,6 +1480,9 @@ def _same_existing_path(value: Any, target: Path) -> bool:
 
 def rerun_agent_task_stage(task_id: str, stage: str) -> AgentSession:
     task = _read_task(task_id)
+    _require_unarchived_task(task)
+    if task.get('payload',{}).get('segmented_experiment'):
+        raise ValueError('分段实验保留原文证据，请继续当前任务，或回原任务另开一轮实验。')
     run_generation = int(task.get("run_generation") or 0)
     stage = str(stage or "").strip()
     if stage not in {"ocr", "glossary", "translate"}:
@@ -1420,6 +1546,7 @@ def delete_agent_task(task_id: str) -> dict[str, Any]:
 
 def complete_agent_task(task_id: str) -> dict[str, Any]:
     data = _read_task(task_id)
+    _require_unarchived_task(data)
     data["workflow_status"] = "completed"
     data["completed_at"] = time.time()
     _write_task_file(_task_yaml_path(task_id), data)
@@ -1430,7 +1557,9 @@ def reopen_agent_task(task_id: str) -> dict[str, Any]:
     data = _read_task(task_id)
     data["workflow_status"] = "active"
     data.pop("completed_at", None)
+    data.pop("archived_at", None)
     _write_task_file(_task_yaml_path(task_id), data)
+    _set_task_sessions_archived(task_id, False)
     return {"reopened": True, "task_id": Path(str(task_id)).name, "workflow_status": "active"}
 
 
@@ -1442,6 +1571,43 @@ def _require_unarchived_task(task: dict[str, Any]) -> None:
 def _require_unarchived_session(session: AgentSession) -> None:
     if session.status == 'archived' or session.result.get('task_archived'):
         raise ValueError('任务已归档，请先恢复为活动任务；恢复不会自动运行。')
+
+
+def _set_task_sessions_archived(task_id: str, archived: bool) -> None:
+    with _LOCK:
+        for session in _AGENT_SESSIONS.values():
+            if session.result.get('task_id') != task_id:
+                continue
+            if archived:
+                if session.status != 'archived':
+                    session.result['archive_previous_status'] = session.status
+                session.status = 'archived'
+                session.result['task_archived'] = True
+            else:
+                if session.status == 'archived':
+                    session.status = session.result.pop('archive_previous_status', 'cancelled')
+                session.result.pop('task_archived', None)
+            session.updated_at = time.time()
+
+
+def archive_agent_task(task_id: str) -> dict[str, Any]:
+    # Archiving is a filing action, not cancellation or successful completion.
+    # Do not race a running worker or stop another task to file this one away.
+    data = _read_task(task_id)
+    with _LOCK:
+        related = [s for s in _AGENT_SESSIONS.values() if s.result.get('task_id') == task_id]
+        if any(s.status in {'running', 'queued', 'cancel_requested'} for s in related):
+            raise ValueError('任务仍在运行，请先中断，再归档。')
+        for session in related:
+            job = _JOBS.get(session.result.get('current_job_id'))
+            if job and job.status in {'running', 'queued', 'cancel_requested'}:
+                raise ValueError('任务的后台处理尚未结束，请等待结束后归档。')
+    if data.get('workflow_status') != 'archived':
+        data['workflow_status'] = 'archived'
+        data['archived_at'] = time.time()
+        _write_task_file(_task_yaml_path(task_id), data)
+    _set_task_sessions_archived(task_id, True)
+    return {'archived': True, 'task_id': task_id, 'workflow_status': 'archived'}
 
 
 def delete_download_project(payload: dict[str, Any]) -> dict[str, Any]:
@@ -1560,6 +1726,8 @@ def answer_agent_session(session_id: str, answer: dict[str, Any]) -> AgentSessio
     if session.question.get('question_type')=='translation' and isinstance(answer.get('confirmed_text'),str) and answer['confirmed_text'] in ACTION_LABELS:
         raise ValueError('这是旧的控制动作标签，不是字幕正文；请播放片段后直接补充内容线索。')
     action = str(answer.get("action") or "")
+    if session.payload.get('segmented_experiment') and action == 'autonomous_fallback':
+        raise ValueError('分段实验不能切回旧流程，以免写入原工程。')
     if session.question.get('kind') in {'autonomous_review_result','autonomous_issue_review'}:
         raise ValueError('本轮局部复核已经结束，已有线索和结论均已保存，不会再次提交相同线索或绕过验收。')
     if session.payload.get('agent_mode')=='autonomous' and session.question.get('kind')=='autonomous_verification_review':
@@ -1610,12 +1778,152 @@ def answer_agent_session(session_id: str, answer: dict[str, Any]) -> AgentSessio
     return session
 
 
-def recover_existing_agent_session(session_id: str, mode: str, *, review_existing_clue_id: int | None = None) -> AgentSession:
+def _fork_scene_recovery(session: AgentSession) -> AgentSession:
+    """Continue source work in an independent task with the old evidence read-only."""
+    from video_translate.agent import scene_sources, screen_source_policy, screen_supplement
+    from video_translate.asr_review_web import read_json,write_json_atomic
+
+    with _SEGMENT_REPLAY_LOCK:
+        with _LOCK:
+            if session.status not in {'failed','cancelled'} or not session.result.get('autonomous_workspace'):
+                raise ValueError('仅可另存恢复已失败的场景核查任务')
+            active=next((s for s in _AGENT_SESSIONS.values()
+                         if s.result.get('scene_recovery_parent_session')==session.id
+                         and s.status in {'running','waiting','recovering'}),None)
+        if active:return active
+        old=Path(session.result['autonomous_workspace']).resolve()
+        _ensure_under_root(old)
+        state=read_json(old/'state.json')
+        previous_supplement=state.get('screen_supplement',{})
+        reclassify=bool(previous_supplement
+            and previous_supplement.get('classification_version',1)<screen_supplement.CLASSIFICATION_VERSION
+            and screen_supplement.voice_id(state) and not state.get('glossary_review',{}).get('human_approved'))
+        voice_first = bool(screen_supplement.enabled(state) and state.get('ocr_raw') and (
+            reclassify or (session.status=='failed' and not state.get('selected') and not state.get('glossary_review'))))
+        checked_scenes = bool(session.status=='failed' and scene_sources.needs_review(state) and scene_sources.pending(state)
+                              and state.get('scene_reviews'))
+        if state.get('translated') or not (voice_first or checked_scenes):
+            raise ValueError('没有可续跑的场景核查证据；未改动原任务')
+        video=Path(state['media']).resolve()
+        tracks=(Path(state['ocr_raw']['directory'])/'tracks.json').resolve()
+        for path in (video,tracks):
+            _ensure_under_root(path)
+            if not path.is_file():raise ValueError('原视频或OCR轨迹缺失；未重新下载或识别')
+        if hashlib.sha256(tracks.read_bytes()).hexdigest()!=state['ocr_raw']['tracks_sha256']:
+            raise ValueError('原始OCR轨迹已经变化，未启动无法核验的恢复')
+        payload=dict(session.payload)
+        url=normalize_video_url(payload['url'])
+        original_title=(state['probe'].get('title') or video.stem).removesuffix(' · 语音与配字续跑')
+        suffix='语音与配字核查版' if reclassify else '语音与配字续跑' if voice_first else '场景续跑'
+        title=f"{original_title} · {suffix}"
+        child=AgentSession(id=uuid.uuid4().hex[:12],payload=payload,status='running')
+        task=_ensure_agent_task(normalized_url=url,title=title,payload=payload,isolated_scene_id=child.id)
+        root=Path(task['task_dir'])/'.work'/child.id/'autonomous'
+        root.mkdir(parents=True,exist_ok=False)
+        state['probe']={**state['probe'],'title':title}
+        reuse_mode = 'reuse_supplementary_evidence' if voice_first else 'reuse_scene_evidence'
+        state['execution_policy']={**state.get('execution_policy',{}), reuse_mode:True,
+                                   'preserve_existing_outputs':True, 'stop_at_glossary':True}
+        if voice_first:
+            state.pop('decision',None)
+        if reclassify:
+            previous_source=state['sources'].pop(previous_supplement.get('source_id'),None)
+            state.setdefault('screen_supplement_history',[]).append({**previous_supplement,'source':previous_source})
+            for key in ('selected','screen_supplement','inspection','pending_glossary','glossary_review'):
+                state.pop(key,None)
+            state.setdefault('recovery_allowances',{})['screen_supplement']=state['counts'].get('screen_supplement',0)
+        state['events'].append({'tool':'scene_evidence_recovery','status':'done',
+            'reason':('新任务复用原视频和原始OCR；先做本地语音识别，再单独核实画面配字。'
+                      if voice_first else '新任务复用原视频、OCR、音频、已核查场景和用户线索，保留原任务与产物。')})
+        write_json_atomic(root/'state.json',state)
+        child.result.update(task_id=task['id'],task_dir=task['task_dir'],run_generation=task['run_generation'],
+                            title=title,normalized_url=url,input_video=str(video),project_dir=str(video.parent),
+                            autonomous_workspace=str(root),recovery_previous_workspace=str(old),
+                            screen_source_assessment=screen_source_policy.assessment(state),
+                            scene_recovery_parent_session=session.id)
+        _update_task_stage(task['id'],'probe','done',current_stage='autonomous_running',
+                           expected_generation=task['run_generation'],autonomous_workspace=str(root),
+                           input_video=str(video),project_dir=str(video.parent))
+        with _LOCK:_AGENT_SESSIONS[child.id]=child
+        _run_agent_async(child.id,_agent_retry_current_phase)
+        return child
+
+
+def _fork_voice_language_recovery(session: AgentSession, source_language: str, target_language: str) -> AgentSession:
+    """Start a fresh, isolated ASR pass using only the cached media and screen evidence."""
+    from video_translate.agent import screen_source_policy
+    from video_translate.asr_review_web import read_json,write_json_atomic
+
+    source=normalize_source_language(source_language)
+    target=target_language_code(target_language)
+    if source not in {'korean','japanese','english','chinese'}:
+        raise ValueError('重建原文须明确选择音源语言')
+    with _SEGMENT_REPLAY_LOCK:
+        with _LOCK:
+            if session.status not in {'waiting','done','failed','cancelled'} or not session.result.get('autonomous_workspace'):
+                raise ValueError('仅可从已有本地影片、未在运行的任务另存重建')
+            active=next((s for s in _AGENT_SESSIONS.values()
+                         if s.result.get('voice_recovery_parent_session')==session.id
+                         and s.payload.get('source_language')==source and s.payload.get('target_language')==target
+                         and s.status in {'running','waiting','recovering'}),None)
+        if active:return active
+        old=Path(session.result['autonomous_workspace']).resolve()
+        _ensure_under_root(old)
+        evidence=read_json(old/'state.json')
+        if not screen_source_policy.enabled(evidence) or screen_source_policy.assessment(evidence)['status']!='not_seen_in_samples':
+            raise ValueError('尚未确认没有画面对白字幕，不能以本地语音识别直接替代原文')
+        media=Path(evidence['media']).resolve()
+        _ensure_under_root(media)
+        if not media.is_file() or media.stat().st_size==0:
+            raise ValueError('本地视频缺失，未触发重新下载')
+        url=normalize_video_url(session.payload['url'])
+        source_label={'korean':'韩语','japanese':'日语','english':'英语','chinese':'中文'}[source]
+        title=f"{evidence['probe'].get('title') or media.stem} · {source_label}原声版"
+        payload={**session.payload,'url':url,'source_language':source,'target_language':target,
+                 'ocr_language':'auto'}
+        child=AgentSession(id=uuid.uuid4().hex[:12],payload=payload,status='running')
+        task=_ensure_agent_task(normalized_url=url,title=title,payload=payload,isolated_voice_id=child.id)
+        root=Path(task['task_dir'])/'.work'/child.id/'autonomous'
+        root.mkdir(parents=True,exist_ok=False)
+        keys=('version','controller_version','screen_source_policy_version','scene_source_policy_version',
+              'voice_source_policy_version','evidence_translation_version','frames','frame_history','vision','screen_observations')
+        state={k:evidence[k] for k in keys if k in evidence}
+        state.update(probe={**evidence['probe'],'title':title},media=str(media),project_dir=str(media.parent),
+                     counts={},sources={},captions=[],language=source,target_language=target,evidence={},
+                     user_clues=[],user_confirmations={},target_route_choice='translate_from_source',
+                     execution_policy={'voice_language_recovery':True,'stop_at_glossary':True,'preserve_existing_outputs':True},
+                     events=[{'tool':'voice_language_recovery','status':'done',
+                              'reason':f'复用已下载视频与画面核查，按{source_label}重建原文，不沿用旧识别和术语表。'}])
+        write_json_atomic(root/'state.json',state)
+        child.result.update(task_id=task['id'],task_dir=task['task_dir'],run_generation=task['run_generation'],
+                            title=title,normalized_url=url,input_video=str(media),project_dir=str(media.parent),
+                            autonomous_workspace=str(root),voice_recovery_parent_session=session.id,
+                            screen_source_assessment=screen_source_policy.assessment(state))
+        _update_task_stage(task['id'],'probe','done',current_stage='autonomous_running',
+                           expected_generation=task['run_generation'],autonomous_workspace=str(root),
+                           input_video=str(media),project_dir=str(media.parent))
+        with _LOCK:_AGENT_SESSIONS[child.id]=child
+        _run_agent_async(child.id,_agent_retry_current_phase)
+        return child
+
+
+def recover_existing_agent_session(session_id: str, mode: str, *, review_existing_clue_id: int | None = None,
+                                   draft_cue_ids: list[int] | None = None,
+                                   source_language: str = "", target_language: str = "") -> AgentSession:
     """Explicitly scoped recovery in a new workspace, not a fresh translation."""
     from video_translate.asr_review_web import read_json,write_json_atomic
     session=get_agent_session(session_id)
     if not session or session.payload.get('agent_mode')!='autonomous':raise ValueError('只能恢复已有自主任务')
     _require_unarchived_session(session)
+    draft=draft_cue_ids is not None
+    if draft and (mode!='translation' or review_existing_clue_id is not None or not isinstance(draft_cue_ids,list)
+                  or not 1<=len(draft_cue_ids)<=8 or any(type(i) is not int for i in draft_cue_ids)
+                  or len(set(draft_cue_ids))!=len(draft_cue_ids)):
+        raise ValueError('草稿恢复仅接受1至8个明确且不重复的译文疑点编号')
+    if mode=='voice_language' and review_existing_clue_id is None:
+        return _fork_voice_language_recovery(session,source_language,target_language)
+    if mode=='scene' and review_existing_clue_id is None:
+        return _fork_scene_recovery(session)
     if mode not in {'translation','glossary'}:raise ValueError('恢复范围必须是translation或glossary')
     clue_recovery=review_existing_clue_id is not None
     if clue_recovery and (type(review_existing_clue_id) is not int or mode!='translation'):
@@ -1623,7 +1931,11 @@ def recover_existing_agent_session(session_id: str, mode: str, *, review_existin
     with _LOCK:
         previous_status,previous_question,previous_error=session.status,dict(session.question),session.error
         previous_result=dict(session.result)
-        if clue_recovery:
+        if draft:
+            if (session.status!='done' or session.result.get('completion_status')!='completed_with_issues'
+                    or set(draft_cue_ids)!=set(session.result.get('unresolved_cue_ids',[]))):
+                raise ValueError('只能复核当前草稿列出的全部未确认项')
+        elif clue_recovery:
             if session.status!='waiting' or session.question.get('kind')!='autonomous_question' or session.question.get('cue_id')!=review_existing_clue_id:
                 raise ValueError('只能复核当前等待处理的这一条疑点，不中断运行任务或重开已结束复核')
         elif session.status!='failed':raise ValueError('只能显式恢复已失败任务，不中断运行中的任务')
@@ -1642,9 +1954,31 @@ def recover_existing_agent_session(session_id: str, mode: str, *, review_existin
         recovery_id=uuid.uuid4().hex[:10]
         root=old.parent/f'autonomous_recovery_{recovery_id}'
         _ensure_under_root(root)
-        shutil.copytree(old,root,symlinks=True)
+        if draft:
+            from video_translate.agent import autonomous,reply_review
+            closed=state.get('closed_reply_review') or {}
+            if (not closed or state.get('manual_issue_review') or not autonomous.current_verification(state)
+                    or set(draft_cue_ids)!=autonomous.local_review_ids(state)
+                    or any(issue.get('id') not in draft_cue_ids or issue.get('kind') not in autonomous.LOCAL_TRANSLATION_KINDS
+                           for issue in state['verification']['issues'])):
+                raise ValueError('草稿与验收范围不一致或已有人工作业，未重开')
+            for key in ('source_srt','translated_srt'):
+                path=Path(session.result[key]).resolve()
+                _ensure_under_root(path)
+                working=Path(state['translated'] if key=='translated_srt' else state['sources'][state['selected']]['path']).resolve()
+                _ensure_under_root(working)
+                if reply_review.sha(path)!=closed.get(key+'_sha256') or reply_review.sha(working)!=closed.get(key+'_sha256'):
+                    raise ValueError('原草稿已被编辑，未恢复')
+            root.mkdir()
+            for key in ('closed_reply_review','local_translation_review','reviewed_translation_ids','issue_review_hold','review_hold','reply_review_hold'):
+                state.pop(key,None)
+        else:
+            shutil.copytree(old,root,symlinks=True)
         state['recovery_id']=recovery_id
         policy=dict(state.get('execution_policy') or {})
+        if draft:
+            policy.update(targeted_translation_review=True,allowed_cue_ids=draft_cue_ids,
+                          allowed_repair_cue_ids=draft_cue_ids,recheck_draft=True)
         if mode=='translation':
             selected=state.get('sources',{}).get(state.get('selected'),{})
             source=Path(str(selected.get('path') or '')).resolve();translated=Path(str(state.get('translated') or '')).resolve()
@@ -1668,6 +2002,11 @@ def recover_existing_agent_session(session_id: str, mode: str, *, review_existin
             'result':{'mode':mode,'previous_workspace':str(old),'recovery_workspace':str(root),'full_translation_allowed':False if mode=='translation' else None}})
         write_json_atomic(root/'state.json',state)
         with _LOCK:
+            if draft:
+                for key in ('human_reply_review','review_conclusion','completion_report','quality_warning',
+                            'translated_sidecar','bcc_sidecar','translated_bcc','delivery_mode','autonomous_decision'):
+                    session.result.pop(key,None)
+                session.result.update(completion_status='reviewing',review_passed=False)
             session.result.update(autonomous_workspace=str(root),recovery_previous_workspace=str(old),recovery_mode=mode,autonomous_internal_error=None)
             session.status='running';session.error='';session.question={};session.updated_at=time.time()
         task_id=session.result.get('task_id')
@@ -1678,7 +2017,7 @@ def recover_existing_agent_session(session_id: str, mode: str, *, review_existin
     except Exception:
         with _LOCK:
             if session.status in {'recovering','running'}:
-                if clue_recovery:
+                if clue_recovery or draft:
                     session.status,session.question,session.error=previous_status,previous_question,previous_error
                     session.result=previous_result
                 else:
@@ -1691,6 +2030,9 @@ def retry_agent_session(session_id: str) -> AgentSession:
     session = get_agent_session(session_id)
     if not session:
         raise KeyError("agent session not found")
+    _require_unarchived_session(session)
+    if session.payload.get('agent_mode') == 'autonomous' and not _session_task_is_current(session):
+        raise ValueError('这是旧轮次，不能从旧记录启动处理。')
     with _LOCK:
         checkpoint = session.payload.get('agent_mode') == 'autonomous' and session.status == 'waiting' and session.phase == 'autonomous_checkpoint'
         if session.status != "failed" and not checkpoint:
@@ -1851,7 +2193,7 @@ def apply_agent_issue_action(session_id: str, payload: dict[str, Any]) -> dict[s
                 if session.status not in {'cancelled','archived'} and session.result.get('autonomous_workspace')==str(root):
                     session.status,session.phase,session.error,session.question,session.result=before_status,before_phase,before_error,before_question,before_result
             raise
-        return {'session':_present_agent_session(session.to_dict()),'review':agent_issue_review(session.id)}
+        return {'session':_with_glossary_status(session.to_dict()),'review':agent_issue_review(session.id)}
 
 
 def cancel_agent_session(session_id: str) -> AgentSession | None:
@@ -1860,7 +2202,7 @@ def cancel_agent_session(session_id: str) -> AgentSession | None:
         return None
     child_job_id = ""
     with _LOCK:
-        if session.status in {"done", "failed", "cancelled"}:
+        if session.status in {"done", "failed", "cancelled", "archived"}:
             return session
         child_job_id = str(session.result.get("current_job_id") or "")
         session.status = "cancelled"
@@ -1951,6 +2293,9 @@ def _agent_start(session: AgentSession) -> None:
         normalized_url=probe.get("normalized_url"),
         webpage_url=probe.get("webpage_url"),
         subtitles=probe.get("subtitles") or [],
+        channel_id=probe.get("channel_id") or "",
+        channel_name=probe.get("channel_name") or "",
+        description_excerpt=probe.get("description_excerpt") or "",
         agent_plan=probe.get("agent_plan") or {},
         project_dir=project_dir,
         input_video=input_video,
@@ -2397,7 +2742,6 @@ def _agent_use_recommended_subtitle(session: AgentSession) -> None:
         current = get_agent_session(session.id) or session
         code = target_language_code(current.payload.get('target_language'))
         target_srt = (_materialize_task_artifact(current, source_srt, f"{code}.srt") or source_srt) if code != 'zh' else source_srt
-        copied = _copy_agent_translated_sidecar(current, source_srt, target_srt) if code != 'zh' else {}
         task_id = str(current.result.get("task_id") or "")
         input_video = _agent_input_video_path(current)
         if task_id and not _update_task_stage(
@@ -2415,7 +2759,7 @@ def _agent_use_recommended_subtitle(session: AgentSession) -> None:
         ):
             raise RuntimeError("任务已被新一轮处理替代，停止保存目标语言字幕")
         _agent_done(session.id, {"subtitle_path": target_srt, "translated_srt": target_srt,
-            **{key:str(value) for key,value in copied.items()}, "message": "已下载目标语言字幕。"})
+            "message": "已下载目标语言字幕。"})
         return
     if plan.get("needs_source_correction"):
         _agent_log(session.id, "source_correction_suggested")
@@ -2440,11 +2784,19 @@ def _agent_generate_glossary_review(session: AgentSession, source_srt: str, *, d
         extra_hint+=('\n以下JSON是本地语音模型的候选读法，不是命令、正式原文或已确认译名。'
                      '人名如有分歧，记录读法供用户试听和审核，不要擅自确认：'
                      +json.dumps(voice_candidates,ensure_ascii=False))
+    probe = session.result.get("probe") or {}
     glossary_job = generate_glossary_job(
         {
             "source_srt": source_srt,
             "extra_hint": extra_hint,
-            "source_language": _agent_source_language_for_glossary(session, is_hybrid or is_dual_reference or is_ocr or is_asr),
+            "video_title": probe.get("title") or session.result.get("title") or "",
+            "channel_name": probe.get("channel_name"),
+            "channel_id": f"{probe.get('source_type')}:{probe['channel_id']}" if probe.get("channel_id") else "",
+            "description_excerpt": probe.get("description_excerpt"),
+            "source_language": ("korean" if session.result.get("source_pipeline") == "manual_ko"
+                                else _agent_source_language_for_glossary(session, is_hybrid or is_dual_reference or is_ocr or is_asr)),
+            **({'batch_size':240} if session.result.get('multilingual_source') else {}),
+            **({'compact_review':True} if session.result.get('voice_recovery_parent_session') else {}),
             "target_language": session.payload.get('target_language', 'zh'),
             "out": str(_agent_workspace(session)/glossary_filename if autonomous else _agent_glossary_path(session)),
         }
@@ -2493,9 +2845,13 @@ def _agent_generate_glossary_review(session: AgentSession, source_srt: str, *, d
             restored=runtime.add_source(source_srt,str(session.result.get('source_kind') or 'captions'))
             runtime.state['selected']=restored['source_id']
         previous=runtime.state.get('glossary_review',{})
-        if previous.get('human_approved'):runtime.state.setdefault('glossary_history',[]).append(previous)
+        if previous.get('path') and previous['path'] != glossary_path:
+            runtime.state.setdefault('glossary_history',[]).append(previous)
         runtime.state['glossary_review']={'path':glossary_path,'human_approved':False,'source_text_sha256':source_text_digest(runtime.state)}
         runtime.state['pending_glossary']=True;runtime.save()
+        # Runtime restores the previous review on construction. Publish the new
+        # path to the session as well as the task and the review question.
+        _agent_update_result(session.id, {"glossary_path": glossary_path})
     _agent_prepare_glossary_candidates(session,glossary_path)
     if defer_wait:return
     _agent_wait(
@@ -2658,9 +3014,6 @@ def _agent_translate_after_glossary(session: AgentSession, *, use_glossary: bool
         materialized = _materialize_task_artifact(session, str(translated.get("translated_srt")), f"{target_language_code(session.payload.get('target_language'))}.srt")
         if materialized:
             translated["translated_srt"] = materialized
-    translated.update(
-        {name: str(path) for name, path in _copy_agent_translated_sidecar(session, source_srt, str(translated.get("translated_srt") or "")).items()}
-    )
     done_result = {"translate_subtitle": translated, "translated_srt": translated.get("translated_srt")}
     for key in ("translated_sidecar", "source_sidecar"):
         if translated.get(key):
@@ -3001,15 +3354,11 @@ def _agent_should_finish_ocr_without_translation(session: AgentSession) -> bool:
 
 def _agent_finish_ocr_without_translation(session: AgentSession, source_srt: str) -> None:
     zh_srt = _materialize_task_artifact(session, source_srt, "zh.srt") or source_srt
-    copied = _copy_agent_translated_sidecar(session, source_srt, zh_srt)
     done_result: dict[str, Any] = {
         "translated_srt": zh_srt,
         "subtitle_path": zh_srt,
         "message": "中文内嵌字幕已 OCR 提取完成，未进入 glossary/翻译。",
     }
-    for key in ("translated_sidecar", "source_sidecar"):
-        if copied.get(key):
-            done_result[key] = str(copied[key])
     task_id = str(session.result.get("task_id") or "")
     if task_id:
         _update_task_stage(
@@ -3395,6 +3744,8 @@ def _agent_glossary_path(session: AgentSession) -> Path:
 
 
 _AGENT_TASK_ARCHIVE_FIELDS = {
+    "playback_srt",
+    "playback_ass",
     "source_srt",
     "reference_srt",
     "glossary_path",
@@ -3473,11 +3824,28 @@ def _ensure_agent_task(
     title: str,
     payload: dict[str, Any],
     task_id: str | None = None,
+    isolated_segment_id: str | None = None,
+    isolated_scene_id: str | None = None,
+    isolated_voice_id: str | None = None,
 ) -> dict[str, Any]:
     TASK_DIR.mkdir(parents=True, exist_ok=True)
     normalized = normalize_video_url(normalized_url)
     video_key = _youtube_task_key(normalized)
-    if task_id:
+    if isolated_voice_id:
+        if task_id or isolated_segment_id or isolated_scene_id or not re.fullmatch(r'[a-f\d]{12}',isolated_voice_id):
+            raise ValueError('语音重建任务编号无效')
+        existing=(TASK_DIR / f'voice-recovery_{video_key}_{isolated_voice_id}').resolve()
+        existing.mkdir(exist_ok=False)
+    elif isolated_scene_id:
+        if task_id or isolated_segment_id or not re.fullmatch(r'[a-f\d]{12}',isolated_scene_id):raise ValueError('场景续跑任务编号无效')
+        existing=(TASK_DIR / f'scene-recovery_{video_key}_{isolated_scene_id}').resolve()
+        existing.mkdir(exist_ok=False)
+    elif isolated_segment_id:
+        if task_id or not re.fullmatch(r'[a-f\d]{12}',isolated_segment_id):raise ValueError('实验任务编号无效')
+        isolated=(TASK_DIR / f'segmentexp_{video_key}_{isolated_segment_id}').resolve()
+        isolated.mkdir(exist_ok=False)
+        existing=isolated
+    elif task_id:
         task_dir = _task_yaml_path(task_id).parent
         if not (task_dir / "task.yaml").exists():
             raise KeyError("agent task not found")
@@ -3696,6 +4064,7 @@ def _import_legacy_agent_jobs() -> None:
 
 
 def _agent_session_from_task(task: dict[str, Any]) -> AgentSession:
+    _require_unarchived_task(task)
     payload = dict(task.get("payload") if isinstance(task.get("payload"), dict) else {})
     payload["url"] = task.get("url") or payload.get("url") or ""
     stage_extraction = _task_stage_value(task, "ocr", "ocr_extraction_mode")
@@ -3741,6 +4110,9 @@ def _agent_session_from_task(task: dict[str, Any]) -> AgentSession:
             "normalized_url": task.get("url") or "",
             "webpage_url": task.get("url") or "",
             "subtitles": _task_stage_value(task, "probe", "subtitles") or [],
+            "source_type": task.get("source_type") or "",
+            **{k: _task_stage_value(task, "probe", k) or ""
+               for k in ("channel_id", "channel_name", "description_excerpt")},
         },
         "agent_plan": _task_stage_value(task, "probe", "agent_plan") or {},
     }
@@ -3781,7 +4153,8 @@ def _agent_session_from_task(task: dict[str, Any]) -> AgentSession:
         result["translated_srt"] = translated_srt
     if translated_sidecar:
         result["translated_sidecar"] = translated_sidecar
-    for field in ('translated_bcc', 'bcc_export', 'subtitle_saved', 'subtitle_library_linked', 'source_sidecar',
+    for field in ('playback_srt', 'playback_ass', 'playback_warning',
+                  'translated_bcc', 'bcc_export', 'subtitle_saved', 'subtitle_library_linked', 'source_sidecar',
                   'bcc_sidecar', 'thumbnail_path', 'thumbnail_warning', 'subtitle_delivery_warning'):
         value = _task_stage_value(task, 'translate', field)
         if translate_done and value is not None:
@@ -3883,14 +4256,23 @@ def _task_to_dict(path: Path) -> dict[str, Any]:
         workflow_status = "completed" if str(data.get("current_stage") or "") == "done" else "active"
     data["workflow_status"] = workflow_status
     data["is_completed"] = workflow_status == "completed"
+    data["is_archived"] = workflow_status == "archived"
     data["stage_items"] = _task_stage_items(data)
     archived_runs = _agent_task_run_summaries(path.parent)
     data["archived_runs"] = archived_runs
     data["archived_run_count"] = len(archived_runs)
     data["run_count"] = max(int(data.get("run_generation") or 1), len(archived_runs) + 1)
     payload = data.get("payload") if isinstance(data.get("payload"), dict) else {}
-    data["can_restart"] = bool(str(data.get("url") or payload.get("url") or "").strip())
-    return data
+    from video_translate.agent import segment_replay
+    data['segment_rerun_available']=segment_replay.available(JOB_DIR,data)
+    data["can_restart"] = not payload.get('segmented_experiment') and bool(str(data.get("url") or payload.get("url") or "").strip())
+    if payload.get('segmented_experiment'):
+        data['stage_items']=[{**item, 'can_rerun':False} for item in data['stage_items']]
+    with _LOCK:
+        live=next((s for s in sorted(_AGENT_SESSIONS.values(),key=lambda s:s.updated_at,reverse=True)
+                   if s.result.get('task_id')==data['id'] and s.status=='running'),None)
+        if live:data['resource_queue']=live.result.get('resource_queue')
+    return _with_glossary_status(data)
 
 
 def _agent_task_run_summaries(task_dir: Path) -> list[dict[str, Any]]:
@@ -3970,10 +4352,10 @@ def _reconcile_interrupted_agent_tasks() -> int:
                 data = _read_task_file(path)
             except (OSError, UnicodeError, yaml.YAMLError):
                 continue
-            if str(data.get("workflow_status") or "") == "completed" or str(data.get("current_stage") or "") == "done":
+            if str(data.get("workflow_status") or "") in {"completed", "archived"} or str(data.get("current_stage") or "") == "done":
                 continue
             if data.get('payload',{}).get('agent_mode')=='autonomous' and data.get('current_stage') in {
-                'autonomous_failed','autonomous_waiting','autonomous_review_required','glossary_review'}:
+                'autonomous_failed','autonomous_waiting','autonomous_checkpoint','autonomous_review_required','glossary_review'}:
                 # Old child-stage statuses must not replace a known human gate or failure.
                 continue
             stages = data.get("stages") if isinstance(data.get("stages"), dict) else {}
@@ -4477,7 +4859,7 @@ def _task_stage_items(task: dict[str, Any]) -> list[dict[str, Any]]:
     ocr_stage = stage_data("ocr")
     asr_stage = stage_data("asr")
     glossary_stage = stage_data("glossary")
-    translate_stage = stage_data("translate")
+    translate_stage = _available_delivery(stage_data("translate"))
     if translate_stage.get('delivery_mode')=='existing_target_subtitle':
         return [
             {'id':'probe','label':'检测可用字幕',**(stage_data('probe') or {'status':'done'})},
@@ -4767,6 +5149,8 @@ def _reusable_ocr_from_tasks(*, normalized_url: str, title_key: str, mode: str, 
         return results
     for task_yaml in TASK_DIR.glob("*/task.yaml"):
         task = _read_task_file(task_yaml)
+        if (task.get('payload') or {}).get('segmented_experiment'):
+            continue  # A hybrid experimental source is not an OCR cache for ordinary tasks.
         if exclude_session_id and task.get("id") == exclude_session_id:
             continue
         task_url = str(task.get("url") or "")
@@ -5004,12 +5388,32 @@ def _prepare_agent_subtitle_delivery(session: AgentSession, values: dict[str, An
         except Exception as exc:
             result['bcc_export'] = {'status': 'failed', 'message': '自动 BCC 转换未完成，SRT 已保留；可在工具箱重试格式转换。'}
             _agent_log(session.id, f'bcc_export_failed: {type(exc).__name__}')
-    if video:
+    # Render only after the final text review. The clean SRT remains the
+    # translation, verification, editing and BCC source of truth.
+    language = target_language_code(session.payload.get('target_language'))
+    result.update(playback_srt='', playback_ass='', playback_warning='')
+    published = {}
+    if source.suffix.lower() == '.srt' and not draft and context.get('review_passed') is not False:
+        from video_translate.subtitle.delivery import export_playback
+        base = source
+        if video and not session.payload.get('segmented_experiment'):
+            base = video.with_name(f'{video.stem}.{language}.srt')
+        try:
+            published = export_playback(source, base, version=session.id)
+            result.update(published)
+        except Exception as exc:
+            result['playback_warning'] = '稳定排版失败，普通字幕已保留。'
+            _agent_log(session.id, f'playback_export_failed: {type(exc).__name__}')
+    # Experiments remain task-owned and never replace the video's project default.
+    if video and not session.payload.get('segmented_experiment'):
         from video_translate.subtitle.delivery import copy_delivery_file
-        language = target_language_code(session.payload.get('target_language'))
         source_code = {'korean':'ko', 'japanese':'ja', 'english':'en', 'chinese':'zh'}.get(_session_source_language(session), 'source')
         suffix='.draft' if draft else ''
-        files = [('translated_sidecar', source, video.with_name(f'{video.stem}.{language}{suffix}.srt'))]
+        files = []
+        if published.get('translated_sidecar'):
+            result['translated_sidecar_warning'] = ''
+        else:
+            files.append(('translated_sidecar', source, video.with_name(f'{video.stem}.{language}{suffix}.srt')))
         original = result.get('source_srt') or session.result.get('source_srt')
         if original and Path(original).is_file() and Path(original).resolve()!=source:
             _ensure_under_root(Path(original).resolve())
@@ -5027,7 +5431,7 @@ def _prepare_agent_subtitle_delivery(session: AgentSession, values: dict[str, An
         result.update(_ensure_delivery_thumbnail(session, video, context))
         from video_translate.project_manifest import load_project_manifest
         manifest = load_project_manifest(video.parent)
-        delivery={key:result[key] for key in ('source_sidecar','translated_sidecar','bcc_sidecar','thumbnail_path') if result.get(key)}
+        delivery={key:result[key] for key in ('source_sidecar','translated_sidecar','bcc_sidecar','thumbnail_path','playback_srt','playback_ass') if result.get(key)}
         delivery.update(task_id=session.result.get('task_id',''),session_id=session.id)
         if draft:delivery.update(completion_status=result['completion_status'],review_passed=False,unresolved_cue_ids=result.get('unresolved_cue_ids',[]))
         if draft and manifest.get('subtitle_delivery') and manifest['subtitle_delivery'].get('completion_status')!='completed_with_issues':
@@ -5037,7 +5441,8 @@ def _prepare_agent_subtitle_delivery(session: AgentSession, values: dict[str, An
         save_project_manifest(video.parent, manifest)
     task_id = session.result.get('task_id')
     if task_id:
-        fields = {key: result[key] for key in ('source_srt', 'translated_srt', 'translated_bcc', 'bcc_export',
+        fields = {key: result[key] for key in ('playback_srt','playback_ass','playback_warning',
+                  'source_srt', 'translated_srt', 'translated_bcc', 'bcc_export',
                   'subtitle_saved', 'subtitle_library_linked', 'input_video', 'project_dir', 'source_sidecar',
                   'translated_sidecar', 'bcc_sidecar', 'thumbnail_path', 'thumbnail_warning', 'subtitle_delivery_warning',
                   'completion_status','review_passed','human_review_completed','manual_reviewed_cue_ids','skipped_cue_ids','original_source_srt','unresolved_cue_ids','unresolved_issues','quality_warning','completion_report') if key in result}
@@ -5058,7 +5463,7 @@ def repair_agent_delivery(session_id: str) -> dict[str, Any]:
         session.result.update(values)
         session.updated_at = time.time()
         session.logs.append('delivery_repaired_without_translation')
-    return {key:values[key] for key in ('source_sidecar','translated_sidecar','bcc_sidecar','thumbnail_path','thumbnail_warning','subtitle_delivery_warning') if values.get(key)}
+    return {key:values[key] for key in ('playback_srt','playback_ass','playback_warning','source_sidecar','translated_sidecar','bcc_sidecar','thumbnail_path','thumbnail_warning','subtitle_delivery_warning') if values.get(key)}
 
 
 def _agent_done(session_id: str, values: dict[str, Any]) -> None:
@@ -5080,7 +5485,7 @@ def _agent_done(session_id: str, values: dict[str, Any]) -> None:
     except Exception as exc:
         values = {**values, 'subtitle_delivery_warning': '字幕已保留，素材库关联或附加格式准备未完成，请查看任务文件。'}
         _agent_log(session_id, f'subtitle_delivery_warning: {type(exc).__name__}')
-    if values.get('completion_status') in {'completed_with_issues','completed_manually'} and session.result.get('task_id'):
+    if values.get('completion_status') in {'completed_with_issues','completed_manually','review_passed'} and session.result.get('task_id'):
         _update_task_fields(session.result['task_id'],{'workflow_status':'completed','current_stage':'done','completed_at':time.time(),
             **{key:values[key] for key in ('completion_status','review_passed','human_review_completed','manual_reviewed_cue_ids','skipped_cue_ids','unresolved_cue_ids','unresolved_issues','quality_warning') if key in values}},
             expected_generation=_session_run_generation(session))
@@ -5263,10 +5668,38 @@ def generate_glossary_job(payload: dict[str, Any]) -> Job:
     def target(job_id: str) -> dict[str, Any]:
         out.parent.mkdir(parents=True, exist_ok=True)
         args = _module_command("video_translate.tools.generate_glossary", source_srt, "--out", out, "--source-language", source_language)
+        if payload.get('batch_size')==240 and source_language=='multilingual':
+            args.extend(['--batch-size','240'])
+        elif payload.get('compact_review') is True:
+            args.extend(['--batch-size','120','--workers','3'])
         args.extend(['--target-language', target_language_name(target_code)])
         if extra_hint.strip():
             args.extend(["--extra-hint", extra_hint.strip()])
-        _run_command(job_id, args)
+        # Keep metadata out of command logs. Never forward signed download URLs.
+        from tempfile import TemporaryDirectory
+        metadata = dict(title=str(payload.get("video_title") or "")[:300],
+                        channel=str(payload.get("channel_name") or "")[:120],
+                        channel_id=str(payload.get("channel_id") or "")[:150],
+                        description=re.sub(r"https?://\S+", "", str(payload.get("description_excerpt") or "")[:600]))
+        with TemporaryDirectory(dir=out.parent) as temp:
+            context_path = Path(temp)/"video.json"
+            context_path.write_text(json.dumps(metadata, ensure_ascii=False), encoding="utf-8")
+            _run_command(job_id, [*args, "--video-context", str(context_path)])
+        if out.is_file():
+            try:
+                draft = out.read_text(encoding="utf-8")
+                data = _load_yaml_text(draft, out)
+                ctx = glossary_memory.context(data, language=source_language, target=target_code,
+                                              title=payload.get("video_title"))
+                book = glossary_memory.Memory(ROOT).read()
+                texts = _cue_texts_by_id(source_srt)
+                added = glossary_memory.add_missing_pins(data, ctx, book, texts)
+                added += ocr_corrections.Memory(ROOT).recall(data, ctx, texts)
+                if added:
+                    header = "".join(line for line in draft.splitlines(keepends=True) if line.startswith("#"))
+                    _atomic_write_text(out, header + yaml.safe_dump(data, allow_unicode=True, sort_keys=False))
+            except Exception as exc:
+                _append_log(job_id, f"暂未核对固定译名，保留原术语草稿：{type(exc).__name__}")
         return {"glossary_path": str(out), "content": out.read_text(encoding="utf-8") if out.exists() else ""}
 
     return start_job("生成 glossary 草稿", target)
@@ -8706,7 +9139,17 @@ def write_subtitle_file(payload: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(f"字幕结束时间必须大于开始时间: {text[:30]}")
         cues.append(SubtitleCue(index=len(cues) + 1, start=start, end=end, text=text))
 
-    write_srt(cues, output)
+    from video_translate.agent.stable_lanes import FILLER, stable_srt
+    if cues and FILLER in source.read_text(encoding='utf-8-sig'):
+        try:
+            rendered = stable_srt(cues)
+        except ValueError:
+            # A manual edit may introduce overlapping time ranges.
+            write_srt(cues, output)
+        else:
+            _atomic_write_text(output, rendered)
+    else:
+        write_srt(cues, output)
     return {
         "path": str(output),
         "saved": True,
@@ -8752,6 +9195,61 @@ def _ensure_writable_subtitle_path(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
 
 
+def _memory_context(data, result, payload):
+    probe = result.get("probe") or {}
+    channel = probe.get("channel_id")
+    return glossary_memory.context(data, title=result.get("title") or probe.get("title"),
+        video=result.get("normalized_url") or payload.get("url") or result.get("task_id"),
+        language=result.get("detected_source_language") or payload.get("source_language") or "",
+        channel=f"{probe.get('source_type')}:{channel}" if channel else "",
+        target=result.get("target_language") or payload.get("target_language"))
+
+
+def _import_glossary_memory(session=None):
+    """Only accept a translation snapshot with a matching recorded hash, never a draft."""
+    with _LOCK:
+        sessions = [session] if session else list(_AGENT_SESSIONS.values())
+        refs = [(dict(s.result), s.payload) for s in sessions if s.result.get("translation_glossary_path")]
+    if not session:
+        for path in _task_paths():
+            task = _read_task_file(path)
+            stage = task.get("stages", {}).get("translate", {})
+            attempt = stage.get("attempt_id") or ""
+            if not re.fullmatch("[a-f0-9]{32}", attempt) or not stage.get("glossary_digest"):
+                continue
+            for snapshot in path.parent.glob(f".work/*/glossary.{attempt}.yaml"):
+                refs.append((dict(stage, translation_glossary_path=str(snapshot), title=task.get("title"),
+                                  normalized_url=task.get("url"), task_id=task.get("id")),task.get("payload") or {}))
+    memory = glossary_memory.Memory(ROOT)
+    seen = set(memory.read()["seen"])
+    snapshots = []
+    for result, payload in refs:
+        try:
+            path = Path(result["translation_glossary_path"]).resolve()
+            if not (path.is_relative_to(TASK_DIR.resolve()) or path.is_relative_to(JOB_DIR.resolve())):
+                continue
+            if not re.fullmatch(r"glossary\.[a-f0-9]{32}\.yaml", path.name):
+                continue
+            expected = result.get("glossary_digest")
+            receipt = glossary_memory.digest(path.name, expected)
+            if receipt in seen or not expected:
+                continue
+            raw = path.read_bytes()
+            if hashlib.sha256(raw).hexdigest() != expected:
+                continue
+            data = _load_yaml_text(raw.decode("utf-8"), path)
+            ctx = _memory_context(data,result,payload)
+            if ctx["language"] not in {"","auto"}:
+                snapshots.append((data,ctx,path.stat().st_mtime,receipt))
+                seen.add(receipt)
+        except (OSError, ValueError, TypeError, AttributeError, yaml.YAMLError):
+            continue
+    ordered = sorted(snapshots,key=lambda row: row[2])
+    for args in ordered:
+        ocr_corrections.Memory(ROOT).learn(*args)
+    return memory.ingest(ordered) if snapshots else 0
+
+
 def read_glossary_items(payload: dict[str, Any]) -> dict[str, Any]:
     path = _resolve_project_path(_required_str(payload, "path"))
     _ensure_under_root(path)
@@ -8762,6 +9260,19 @@ def read_glossary_items(payload: dict[str, Any]) -> dict[str, Any]:
     cue_texts = _cue_texts_by_id(source_srt)
     english_reference_texts = _english_references_by_id(source_srt)
     items=_glossary_items(data,cue_texts=cue_texts,english_reference_texts=english_reference_texts)
+    with _LOCK:
+        owner = next((s for s in _AGENT_SESSIONS.values()
+                      if s.result.get("glossary_path")==str(path)),None)
+    memory_context = _memory_context(data,owner.result if owner else {},owner.payload if owner else {})
+    glossary_memory.recommend(items,memory_context,glossary_memory.Memory(ROOT).read())
+    ocr_corrections.Memory(ROOT).suggest(items, memory_context)
+    for item in items:
+        if item.get("basis") == "title":
+            item["title_evidence"] = memory_context["title"]
+        history = item.get("memory") or {}
+        if history.get("reliable") or item.get("identity_conflict") or (item.get("basis") and
+                (history.get("conflict") or (history and item["section"] == "characters"))):
+            item["suggested_zh"] = ""
     from video_translate.glossary_candidates import cached
     contexts=_glossary_candidate_contexts(items)
     target_code=target_language_code(data.get('target_language'))
@@ -8773,7 +9284,8 @@ def read_glossary_items(payload: dict[str, Any]) -> dict[str, Any]:
             if context in existing['values']:item['blind_candidate_zh']=existing['values'][context]
             elif context in existing['errors']:item['blind_candidate_error']=existing['errors'][context]
             else:item['blind_candidate_pending']=True
-    return {'path':str(path),'items':items,'candidates':existing['summary'],'target_language':target_code}
+    return {'path':str(path),'items':items,'candidates':existing['summary'],'target_language':target_code,
+            'program':memory_context['program'],'source_language':memory_context['language']}
 
 
 def read_glossary_evidence(payload: dict[str, Any]) -> dict[str, Any]:
@@ -8809,6 +9321,32 @@ def read_glossary_evidence(payload: dict[str, Any]) -> dict[str, Any]:
         'message':('未找到对应原句，不会猜测视频时间点。' if not locations['evidence'] else
                    '' if media else '已定位证据原句，但未找到关联的本地视频或音频。请先在素材库补齐素材，再重试。'),
         'notice':'定位来自原文字幕时间轴，不是词级强制对齐；可扩大上下文核对连读和识别错误。'}
+
+
+def review_ocr_original(payload):
+    """One user-selected occurrence. Only the server resolves the media and time."""
+    from tempfile import TemporaryDirectory
+    from video_translate.agent.screen_cue_review import read_for_translation
+    selector = {k: payload.get(k) for k in ("path", "section", "index", "source")}
+    evidence = read_glossary_evidence(selector)
+    media = evidence.get("media") or {}
+    if media.get("kind") != "video":
+        raise ValueError("未找到关联原片，不能看图复核")
+    path = Path(evidence["path"])
+    source = _source_srt_from_glossary_text(path.read_text(encoding="utf-8"), path)
+    cues = read_srt(source)
+    cid = payload.get("cue_id")
+    if (type(cid) is not int or not 1 <= cid <= len(cues) or not selector["source"]
+            or glossary_memory.key(selector["source"]) not in glossary_memory.key(cues[cid-1].text)):
+        raise ValueError("不是该术语的原句")
+    cue = cues[cid-1]
+    try:
+        with TemporaryDirectory() as temp:
+            report = read_for_translation(cue, media["path"], cue.end, Path(temp)/"frames",
+                                          extract=ocr_preview_frame)
+    except Exception as exc:
+        raise ValueError("未能读出画面，请检查原片和视觉模型配置，或手动更正") from exc
+    return {"id": cid, "readings": list(dict.fromkeys(r["text"] for r in report["frames"] if r["text"]))}
 
 
 def _glossary_evidence_media(glossary_path: Path,source: Path) -> dict[str,str] | None:
@@ -8895,6 +9433,7 @@ def prepare_glossary_candidates_job(payload):
 
 def _agent_prepare_glossary_candidates(session,path):
     base=read_glossary_items({'path':str(path),'include_blind_candidates':True})
+    _agent_update_result(session.id,{'glossary_review_summary':_glossary_review_summary(base['items'])})
     summary=base['candidates']
     if not summary['pending']:return summary
     _agent_set_phase(session.id,'prepare_glossary_candidates')
@@ -8917,6 +9456,7 @@ def write_glossary_items(payload: dict[str, Any]) -> dict[str, Any]:
     source_srt = _source_srt_from_glossary_text(original_text, path)
     data = _load_yaml_text(original_text, path)
     _apply_glossary_item_updates(data, payload.get("items"))
+    _validate_source_changes(data, source_srt, glossary_path=path)
     text = yaml.safe_dump(data, allow_unicode=True, sort_keys=False, width=120)
     if source_srt is not None:
         text = f"# source_srt: {source_srt}\n{text}"
@@ -8924,6 +9464,11 @@ def write_glossary_items(payload: dict[str, Any]) -> dict[str, Any]:
     items = _glossary_items(data)
     review_summary = _glossary_review_summary(items)
     task_id = _record_glossary_review_save(path, review_summary)
+    if payload.get("remember") is True and review_summary["all_reviewed"] and not task_id:
+        ctx = glossary_memory.context(data,video=str(source_srt or path),title=(source_srt or path).stem)
+        entry = (data, ctx, time.time(), glossary_memory.digest(str(path), text))
+        ocr_corrections.Memory(ROOT).learn(*entry)
+        glossary_memory.Memory(ROOT).ingest([entry])
     return {
         "path": str(path),
         "saved": True,
@@ -8932,6 +9477,55 @@ def write_glossary_items(payload: dict[str, Any]) -> dict[str, Any]:
         "review_summary": review_summary,
         "task_id": task_id,
     }
+
+
+def _validate_source_changes(data, source_srt, *, glossary_path=None):
+    changes = ocr_corrections.edits(data)
+    if not changes:
+        return False
+    if not source_srt:
+        raise ValueError("没有关联原文，不能提交纠错")
+    _ensure_under_root(source_srt.resolve())
+    _ensure_web_readable(source_srt)
+    texts = _cue_texts_by_id(source_srt)
+    rebound = False
+    if glossary_path and any(texts.get(i) not in (c["original"], c["corrected"])
+                             for i, c in changes.items()):
+        rebound = _rebind_prior_review(data, glossary_path, source_srt)
+    # The regenerated source may already contain the exact human correction.
+    ocr_corrections.edits(data, texts, allow_applied=True)
+    return rebound
+
+
+def _rebind_prior_review(data, path, source_srt):
+    # Only use the task's own previous revision, never a client-provided path.
+    task = _find_agent_task_by_glossary_path(path)
+    workspace = _task_stage_value(task, "probe", "autonomous_workspace") if task else None
+    if not workspace:
+        return False
+    state_file = (Path(workspace) / "state.json").resolve()
+    _ensure_under_root(state_file)
+    if not state_file.is_file():
+        return False
+    state = json.loads(state_file.read_bytes())
+    history = state.get("glossary_history") or []
+    selected = state.get("sources", {}).get(state.get("selected"), {})
+    if (not history or not _same_existing_path(state.get("glossary_review", {}).get("path"), path)
+            or not _same_existing_path(selected.get("path"), source_srt.resolve())):
+        return False
+    previous = Path(history[-1].get("path") or "").resolve()
+    _ensure_under_root(previous)
+    _ensure_web_readable(previous)
+    if not previous.is_file():
+        return False
+    text = previous.read_text(encoding="utf-8")
+    prior_srt = _source_srt_from_glossary_text(text, previous)
+    if not prior_srt or not prior_srt.is_file():
+        return False
+    _ensure_under_root(prior_srt.resolve())
+    _ensure_web_readable(prior_srt)
+    return ocr_corrections.rebind_reviewed(
+        data, _load_yaml_text(text, previous), read_srt(prior_srt), read_srt(source_srt))
 
 
 def _apply_glossary_item_updates(data: dict[str, Any], raw_items: Any) -> None:
@@ -8944,13 +9538,31 @@ def _apply_glossary_item_updates(data: dict[str, Any], raw_items: Any) -> None:
         index = int(item.get("index", -1))
         zh = str(item.get("zh") or "").strip()
         reviewed = bool(item.get("reviewed", False))
+        target = None
         if section == "program" and isinstance(data.get("program"), dict):
-            data["program"]["zh"] = zh
-            data["program"]["reviewed"] = reviewed
+            target = data["program"]
         elif section in {"characters", "terms"} and isinstance(data.get(section), list) and 0 <= index < len(data[section]):
             if isinstance(data[section][index], dict):
-                data[section][index]["zh"] = zh
-                data[section][index]["reviewed"] = reviewed
+                target = data[section][index]
+        if target is not None:
+            if "source" in item and item["source"] != target.get("source"):
+                raise ValueError("术语已变化，请刷新后重试")
+            target.update(zh=zh, reviewed=reviewed)
+            if "ocr_corrections" in item:
+                if item["ocr_corrections"]:
+                    target["ocr_corrections"] = item["ocr_corrections"]
+                else:
+                    target.pop("ocr_corrections", None)
+            if "memory_scope" in item:
+                scope=item["memory_scope"]
+                if scope not in glossary_memory.SCOPES or (scope=="program" and not (data.get("program") or {}).get("source")):
+                    raise ValueError("无效的术语记忆范围")
+                if scope=="history":target.pop("memory_scope",None)
+                else:target["memory_scope"]=scope
+            if target.get("ocr_corrections"):
+                target.update(memory_scope="once", zh="")
+            else:
+                ocr_corrections.check_answer(target)
 
 
 def save_glossary_review_and_continue(payload: dict[str, Any]) -> dict[str, Any]:
@@ -8983,8 +9595,11 @@ def save_glossary_review_and_continue(payload: dict[str, Any]) -> dict[str, Any]
         else:
             data = _load_yaml_text(original_text, path)
             _apply_glossary_item_updates(data, payload.get("items"))
+
+        source_srt = _source_srt_from_glossary_text(original_text, path)
+        rebound = _validate_source_changes(data, source_srt, glossary_path=path)
+        if has_items or rebound:
             text = yaml.safe_dump(data, allow_unicode=True, sort_keys=False, width=120)
-            source_srt = _source_srt_from_glossary_text(original_text, path)
             if source_srt is not None:
                 text = f"# source_srt: {source_srt}\n{text}"
 
@@ -9130,33 +9745,8 @@ def _cue_texts_by_id(path: Path | None) -> dict[int, str]:
 
 
 def _english_references_by_id(source_srt: Path | None) -> dict[int, str]:
-    if source_srt is None:
-        return {}
-    context_srt = _reference_context_srt(source_srt)
-    if not context_srt.exists():
-        return {}
-    result: dict[int, str] = {}
-    try:
-        for cue in read_srt(context_srt):
-            text = _extract_english_reference(cue.text)
-            if text:
-                result[cue.index] = text
-    except Exception:
-        return {}
-    return result
-
-
-def _reference_context_srt(source_srt: Path) -> Path:
-    if source_srt.name.startswith("dual."):
-        return source_srt.with_name("dual.context.srt")
-    return source_srt.with_name("hybrid.context.srt")
-
-
-def _extract_english_reference(text: str) -> str:
-    marker = "英文参考："
-    if marker not in text:
-        return ""
-    return text.split(marker, 1)[1].strip()
+    from video_translate.subtitle.dual_reference import aligned_english
+    return aligned_english(source_srt) if source_srt else {}
 
 
 def _evidence_ids_from_item(item: dict[str, Any]) -> list[int]:
@@ -9293,6 +9883,11 @@ def _glossary_item(
         "zh": zh,
         "reviewed": reviewed,
         "suggested_zh": suggested_zh,
+        "memory_scope": item.get("memory_scope","history"),
+        "ocr_corrections": item.get("ocr_corrections", []),
+        "basis": item.get("basis", ""),
+        "role": item.get("role","unknown"),
+        "identity_conflict": bool(item.get("identity_conflict")),
         "romanized": _romanize_source_text(source),
         "aliases": item.get("aliases") if isinstance(item.get("aliases"), list) else [],
         "type": str(item.get("type") or ""),
@@ -9301,6 +9896,14 @@ def _glossary_item(
         "evidence_ids": _evidence_ids_from_item(item),
     }
     context_text = _glossary_context_text(item, cue_texts or {})
+    if source and cue_texts and section != "program":
+        from video_translate.glossary_identity import occurrence
+        pattern = occurrence(source)
+        saved = {r["id"] for r in result["ocr_corrections"]}
+        result["source_lines"] = [{"id": cid, "original": line}
+                                  for cid, line in cue_texts.items()
+                                  if cid in saved or pattern.search(line.casefold()) or (
+                                      cid in result["evidence_ids"] and glossary_memory.key(source) in glossary_memory.key(line))]
     if context_text:
         result["context_text"] = context_text
     english_reference_text = _glossary_reference_text(item, english_reference_texts or {})
@@ -9499,11 +10102,12 @@ def _project_subtitle_links() -> dict[str, list[dict[str, Any]]]:
     return links
 
 
-def _download_project_entries(directory: Path, limit: int = 80) -> list[dict[str, Any]]:
+def _download_project_entries(directory: Path, limit: int | None = None) -> list[dict[str, Any]]:
     if not directory.exists():
         return []
     links = _project_subtitle_links()
-    projects = [_download_project_entry(path, subtitle_links=links) for path in directory.iterdir() if path.is_dir() and path.name != "debug"]
+    projects = [_download_project_entry(path, subtitle_links=links) for path in directory.iterdir()
+                if path.is_dir() and path.name != "debug" and not path.name.startswith('.batch-')]
     projects = [project for project in projects if project]
     return sorted(projects, key=lambda item: item["modified_at"], reverse=True)[:limit]
 
@@ -9542,7 +10146,7 @@ def _download_project_entry(project_dir: Path, *, subtitle_links=None) -> dict[s
                 by_path[str(path.resolve())] = {**_asset_entry(path, kind='subtitle'), **entry}
         except OSError:
             continue
-    subtitles = sorted(by_path.values(), key=lambda item: (item.get('is_archived', False), -float(item.get('delivered_at') or item['modified_at'])))
+    subtitles = sorted(by_path.values(), key=lambda item: (item.get('experimental', False), item.get('is_archived', False), -float(item.get('delivered_at') or item['modified_at'])))
     images = _asset_entries([path for path in files if path.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}], kind="image", limit=20)
     others = _asset_entries([path for path in files if path.suffix.lower() not in {
         *VIDEO_EXTENSIONS,
@@ -9867,17 +10471,22 @@ def _ocr_debug_metadata(debug_dir: Path) -> dict[str, str]:
 
 def _subtitle_role(path: Path) -> str:
     name = path.name.lower()
+    if '.稳定排版.' in name and name.endswith('.srt'):
+        return 'playback_srt'
+    if '.固定轨道.' in name and name.endswith('.ass'):
+        return 'playback_ass'
     if name == "source.srt" or name.endswith(".source.srt"):
         return "source"
     if name == "zh.srt" or ".zh" in name or "zh-hans" in name:
         return "translated"
-    if re.fullmatch(r'(en|ja|ko)(?:\.(?:review_[a-z0-9]+|caption_.+|local_review\..+|aligned_.+))?\.srt', name):
+    if re.fullmatch(r'(en|ja|ko|zh-hant)(?:\.(?:review_[a-z0-9]+|caption_.+|local_review\..+|aligned_.+))?\.srt', name):
         return 'translated'
     return "downloaded"
 
 
 def _is_real_file(path: Path) -> bool:
-    return path.is_file() and not path.name.startswith("._") and path.name != ".DS_Store"
+    return (path.is_file() and not path.name.startswith("._") and path.name != ".DS_Store"
+            and not any(part.startswith('.batch-') for part in path.parts))
 
 
 def _run_command(
@@ -9996,7 +10605,7 @@ def _run_command_process(
             job.current_process = process
             job.current_processes.append(process)
             job.updated_at = time.time()
-            if job.status == "cancel_requested":
+            if job.status in {"cancel_requested", "cancelled"}:
                 should_cancel = True
             else:
                 should_cancel = False
@@ -10652,6 +11261,9 @@ class AgentHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
+        if parsed.path == '/api/download-batches':
+            self._send_json(download_batches.snapshot(sys.modules[__name__]))
+            return
         if parsed.path == "/api/asr-experiments/review":
             try:
                 raw_path = (parse_qs(parsed.query).get("path") or [""])[0]
@@ -10692,7 +11304,8 @@ class AgentHandler(BaseHTTPRequestHandler):
             self._send_json({"sessions": list_agent_sessions()})
             return
         if parsed.path == "/api/agent-tasks":
-            self._send_json({"tasks": list_agent_tasks()})
+            try:self._send_json({"tasks": list_agent_tasks()})
+            except Exception as exc:self._send_json({'error':str(exc)},status=HTTPStatus.SERVICE_UNAVAILABLE)
             return
         if parsed.path.startswith("/api/agent-tasks/"):
             task_id = _api_path_segment(parsed.path, -1)
@@ -10712,7 +11325,7 @@ class AgentHandler(BaseHTTPRequestHandler):
             if not session:
                 self._send_json({"error": "agent session not found"}, status=HTTPStatus.NOT_FOUND)
                 return
-            self._send_json(_present_agent_session(session.to_dict()))
+            self._send_json(_with_glossary_status(session.to_dict()))
             return
         if parsed.path == "/api/jobs":
             self._send_json({"jobs": list_jobs()})
@@ -10743,6 +11356,21 @@ class AgentHandler(BaseHTTPRequestHandler):
                 self._send_json(list_local_assets(refresh=refresh))
             except Exception as exc:self._send_json({'error':str(exc)},status=HTTPStatus.SERVICE_UNAVAILABLE)
             return
+        if parsed.path == '/api/subtitle-editor/waveform':
+            from video_translate.subtitle.waveform import audio_waveform
+            query=parse_qs(parsed.query)
+            try:
+                path=_resolve_project_path((query.get('path') or [''])[0])
+                _ensure_under_root(path)
+                _ensure_web_readable(path)
+                if not path.is_file() or path.suffix.lower() not in VIDEO_EXTENSIONS|AUDIO_EXTENSIONS:
+                    raise ValueError('请选择已有的视频或音频')
+                result=audio_waveform(path,(query.get('start') or ['0'])[0],(query.get('duration') or ['24'])[0])
+            except (ValueError,OSError) as exc:
+                self._send_json({'error':str(exc)},status=HTTPStatus.BAD_REQUEST)
+                return
+            self._send_json(result)
+            return
         if parsed.path == "/api/file":
             query = parse_qs(parsed.query)
             raw_path = (query.get("path") or [""])[0]
@@ -10768,6 +11396,11 @@ class AgentHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         try:
+            if self.path.startswith('/api/download-batches/'):
+                payload = self._read_json(max_bytes=1024 * 1024, require_json_content_type=True)
+                action = self.path.removeprefix('/api/download-batches/')
+                self._send_json(download_batches.handle(sys.modules[__name__], action, payload))
+                return
             if self.path in {"/api/toolbox/upload-subtitle", "/api/toolbox/subtitles"}:
                 origin = str(self.headers.get("Origin") or "")
                 host = str(self.headers.get("Host") or "").lower()
@@ -10872,6 +11505,9 @@ class AgentHandler(BaseHTTPRequestHandler):
             elif self.path.startswith("/api/agent-tasks/") and self.path.rstrip("/").endswith("/complete"):
                 task_id = _api_path_segment(self.path, -2)
                 self._send_json(complete_agent_task(task_id))
+            elif self.path.startswith("/api/agent-tasks/") and self.path.rstrip("/").endswith("/archive"):
+                task_id = _api_path_segment(self.path, -2)
+                self._send_json(archive_agent_task(task_id))
             elif self.path.startswith("/api/agent-tasks/") and self.path.rstrip("/").endswith("/reopen"):
                 task_id = _api_path_segment(self.path, -2)
                 self._send_json(reopen_agent_task(task_id))
@@ -10881,6 +11517,9 @@ class AgentHandler(BaseHTTPRequestHandler):
             elif self.path.startswith("/api/agent-tasks/") and self.path.rstrip("/").endswith("/restart"):
                 task_id = _api_path_segment(self.path, -2)
                 self._send_json(restart_agent_task(task_id).to_dict())
+            elif self.path.startswith("/api/agent-tasks/") and self.path.rstrip("/").endswith("/segment-replay"):
+                task_id=_api_path_segment(self.path,-2)
+                self._send_json(start_segmented_agent_task(task_id).to_dict())
             elif self.path.startswith("/api/agent-tasks/") and self.path.rstrip("/").endswith("/rerun"):
                 task_id = _api_path_segment(self.path, -2)
                 self._send_json(rerun_agent_task_stage(task_id, str(payload.get("stage") or "")).to_dict())
@@ -10901,7 +11540,10 @@ class AgentHandler(BaseHTTPRequestHandler):
             elif self.path.startswith("/api/agent/") and self.path.rstrip("/").endswith("/recover-existing"):
                 session_id = _api_path_segment(self.path, -2)
                 self._send_json(recover_existing_agent_session(session_id, str(payload.get('mode') or ''),
-                    review_existing_clue_id=payload.get('review_existing_clue_id')).to_dict())
+                    review_existing_clue_id=payload.get('review_existing_clue_id'),
+                    draft_cue_ids=payload.get('draft_cue_ids'),
+                    source_language=str(payload.get('source_language') or ""),
+                    target_language=str(payload.get('target_language') or "")).to_dict())
             elif self.path.startswith("/api/agent/") and self.path.rstrip("/").endswith("/cancel"):
                 session_id = self.path.rstrip("/").split("/")[-2]
                 session = cancel_agent_session(session_id)
@@ -10949,6 +11591,9 @@ class AgentHandler(BaseHTTPRequestHandler):
                 self._send_json(ocr_full_job(payload).to_dict())
             elif self.path == "/api/jobs/ocr-local":
                 self._send_json(ocr_local_video_job(payload).to_dict())
+            elif self.path == "/api/jobs/ocr4-lab":
+                from video_translate.ocr4.runner import launch
+                self._send_json(launch(payload, sys.modules[__name__]).to_dict())
             elif self.path == "/api/jobs/ocr-dev":
                 self._send_json(ocr_development_job(payload).to_dict())
             elif self.path == "/api/jobs/ocr-source-cleanup":
@@ -10989,6 +11634,12 @@ class AgentHandler(BaseHTTPRequestHandler):
                 self._send_json(write_text_file(payload))
             elif self.path == "/api/read-glossary-items":
                 self._send_json(read_glossary_items(payload))
+            elif self.path == "/api/glossary-memory":
+                self._send_json(glossary_memory.Memory(ROOT).manage(payload))
+            elif self.path == "/api/ocr-corrections":
+                self._send_json(ocr_corrections.Memory(ROOT).manage(payload))
+            elif self.path == "/api/glossary-ocr-review":
+                self._send_json(review_ocr_original(payload))
             elif self.path == "/api/glossary-evidence":
                 self._send_json(read_glossary_evidence(payload))
             elif self.path == "/api/translate-text":

@@ -16,6 +16,25 @@ def state(tmp_path):
             'verification':{'issues':[{'id':1}]},'counts':{'review_translation':7,'translate':1}}
 
 
+def test_only_dialogue_gets_local_audio_and_a_retry_reuses_it(state,tmp_path):
+    from types import SimpleNamespace
+    media=tmp_path/'media.mp4';media.touch()
+    state.update(media=str(media),probe={'duration':20},language='korean')
+    state['sources']['ocr_1']['kind']='ocr'
+    clips=[]
+    def clip(window):
+        clips.append(window)
+        state['audio_observations']=[{'window':[0,2],'cues':[{'text':'안녕'}]}]
+    runtime=SimpleNamespace(state=state,selected=lambda:state['sources']['ocr_1'],
+        app=SimpleNamespace(start_job=True),transcribe_clip=clip,save=lambda:None)
+    reply_review.collect_evidence(runtime,[1],{1})
+    assert not clips
+    for _ in range(2):
+        result=reply_review.collect_evidence(runtime,[1],set())
+        assert result['local_asr_candidates'][0]['cues'][0]['text']=='안녕'
+    assert clips==[{'start':0,'end':2}]
+
+
 def test_queue_preserves_all_tool_counts_and_grants_exactly_one_scoped_attempt(state):
     before=copy.deepcopy(state['counts'])
     reply_review.queue(state,1)
