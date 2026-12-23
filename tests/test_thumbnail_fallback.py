@@ -16,8 +16,8 @@ def image_bytes():
 
 
 def test_youtube_cover_retries_other_sizes_and_validates_bytes(monkeypatch, tmp_path):
-    url = 'https://www.youtube.com/watch?v=abcdefghijk'
-    preferred = 'https://i.ytimg.com/vi_webp/abcdefghijk/maxresdefault.webp'
+    url = 'https://www.youtube.com/watch?v=demo-_id001'
+    preferred = 'https://i.ytimg.com/vi_webp/demo-_id001/maxresdefault.webp'
     candidates = module.thumbnail_candidates({'thumbnail': preferred}, url)
     calls = []
     def fetch(url, **kwargs):
@@ -65,7 +65,7 @@ def test_delivery_repairs_cover_without_rerunning_recognition_or_translation(mon
     project.mkdir()
     video=project/'video.mp4'
     video.write_bytes(b'original video')
-    session=web.AgentSession(id='repair',status='done',payload={'url':'https://youtu.be/abcdefghijk'})
+    session=web.AgentSession(id='repair',status='done',payload={'url':'https://youtu.be/demo-_id001'})
     def fetch(url,**kwargs):
         if 'hqdefault' not in url:raise requests.HTTPError('404')
         return SimpleNamespace(content=image_bytes(),headers={},raise_for_status=lambda:None)

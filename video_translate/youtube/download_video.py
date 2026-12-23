@@ -319,6 +319,8 @@ def download_video(
     format_id=None,
     format_tag=None,
     container=None,
+    save_thumbnail=True,
+    metadata=None,
 ):
     height = parse_quality(quality)
     exact_format_id = normalize_exact_format_id(format_id)
@@ -349,12 +351,16 @@ def download_video(
                 container=exact_container,
             )
             ydl_opts.update(platform_options(video_url, youtube_proxy=DEFAULT_PROXY))
+            if metadata is not None:
+                ydl_opts.update(verbose=False, quiet=True, no_warnings=True)
             print(f"download_attempt: {attempt_name}")
             try:
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                     info = ydl.extract_info(video_url, download=False) if hasattr(ydl, "extract_info") else {}
                     validate_video_info(info, video_url)
                     title = video_title(str(info.get("title") or ""), video_url)
+                    if metadata is not None:
+                        metadata['title'] = title
                     output_title = str(project_title or title)
                     if output_title:
                         update_yt_dlp_outtmpl(
@@ -395,6 +401,8 @@ def download_video(
                     videos = [path for path in matcher(output_path, output_title) if path.parent == project_dir]
                 if archive:
                     videos = [archive_video_path(path) for path in videos]
+                if not save_thumbnail:
+                    return videos
                 thumbnail = thumbnail_url_from_info(info)
                 for video_path in videos:
                     try:
