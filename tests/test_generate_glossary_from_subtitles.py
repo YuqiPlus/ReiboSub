@@ -13,6 +13,31 @@ def _load_module():
     return generate_glossary
 
 
+def test_manual_english_is_context_not_the_glossary_source(monkeypatch, tmp_path):
+    from video_translate.subtitle.dual_reference import aligned_english, attach_english
+    source = tmp_path / "manual.ko.srt"
+    english = tmp_path / "en.srt"
+    out = tmp_path / "terms.yaml"
+    timing = "1\n00:00:00,000 --> 00:00:02,000\n"
+    source.write_text(timing + "레이입니다\n", encoding="utf8")
+    english.write_text(timing + "I'm REI\n", encoding="utf8")
+    assert attach_english(source, english) == 1
+    seen = []
+    def extract(batch, **kwargs):
+        seen.extend(batch)
+        return {"program": None, "characters": [], "terms": []}
+    monkeypatch.setattr(generate_glossary, "_request_batch_candidates", extract)
+    generate_glossary.generate_glossary_draft(source, out, source_language="korean",
+                                             api_key="dummy", model="test", base_url="https://example.invalid")
+    assert seen[0]["source"] == "韩文原文：레이입니다\n英文参考：I'm REI"
+    assert f"# source_srt: {source}" in out.read_text(encoding="utf8")
+    assert source.read_text(encoding="utf8") == timing + "레이입니다\n"
+    assert aligned_english(source) == {1: "I'm REI"}
+    # A wrong-language anchor used to be exported under the English label.
+    attach_english(source, source)
+    assert not aligned_english(source)
+
+
 def test_parse_candidate_response_accepts_fenced_json():
     module = _load_module()
 
@@ -276,7 +301,7 @@ def test_generate_glossary_splits_batch_after_timeout(monkeypatch, tmp_path):
                 "program": None,
                 "characters": [
                     {
-                        "source": f"candidate-{ids[0]}",
+                        "source": "렐짱" if ids[0] == 1 else "나오이 레이",
                         "suggested_zh": "",
                         "evidence_ids": ids,
                         "confidence": 0.5,
@@ -300,4 +325,5 @@ def test_generate_glossary_splits_batch_after_timeout(monkeypatch, tmp_path):
 
     assert calls == [[1, 2, 3, 4], [1, 2], [3, 4]]
     loaded = yaml.safe_load(out.read_text(encoding="utf-8"))
-    assert [item["source"] for item in loaded["characters"]] == ["candidate-1", "candidate-3"]
+    assert [item["source"] for item in loaded["characters"]] == ["렐짱", "나오이 레이"]
+    assert [item["evidence_ids"] for item in loaded["characters"]] == [[1], [3]]

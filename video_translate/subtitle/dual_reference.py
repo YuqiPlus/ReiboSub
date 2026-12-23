@@ -1,14 +1,59 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from video_translate.languages import normalize_source_language
 from video_translate.models import SubtitleCue
-from video_translate.subtitle.srt import write_srt
+from video_translate.subtitle.srt import read_srt, write_srt
 
 
 DEFAULT_MIN_OVERLAP_SECONDS = 0.10
+
+
+def context_path(source: Path) -> Path:
+    if source.name.startswith("dual."):
+        return source.with_name("dual.context.srt")
+    if source.name == "manual.ko.srt":
+        return source.with_suffix(".context.srt")
+    return source.with_name("hybrid.context.srt")
+
+
+def aligned_english(source: Path, cues=None) -> dict[int, str]:
+    """Only attach the references for this timeline. Old Korean anchors were mislabelled English."""
+    context = context_path(source)
+    if not context.is_file() or source == context:
+        return {}
+    try:
+        rows = read_srt(source) if cues is None else cues
+        refs = read_srt(context)
+        if len(rows) != len(refs) or any(
+            a.index != b.index or abs(a.start-b.start) > .001 or abs(a.end-b.end) > .001
+            for a, b in zip(rows, refs)
+        ):
+            return {}
+        result = {}
+        for cue in refs:
+            text = cue.text.partition("英文参考：")[2].strip()
+            if text:
+                result[cue.index] = text
+        body = " ".join(result.values())
+        if not re.search("[a-zA-Z]", body) or len(re.findall("[가-힣]", body)) > len(re.findall("[a-zA-Z]", body)):
+            return {}
+        return result
+    except (ValueError, OSError, UnicodeError):
+        return {}
+
+
+def attach_english(source: Path, reference: Path) -> int:
+    """Write a separate context file; never mix English into the source used for translation."""
+    rows = read_srt(source)
+    dual, debug = build_dual_reference_cues(rows, read_srt(reference))
+    count = sum(bool(item["reference_text"]) for item in debug)
+    if count:
+        write_srt(dual, context_path(source))
+    return count
 
 
 def _source_language_label(source_language: str) -> str:

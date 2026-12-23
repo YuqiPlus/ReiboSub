@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
+  canOpenBackgroundGlossaryReview,
   canReuseOpenedGlossaryReview,
   effectiveTaskStageStatus,
   findGlossaryReviewSession,
@@ -10,6 +11,13 @@ import {
   taskGlossaryOpenPayload,
   taskHasCurrentTranslation,
 } from './glossaryReviewFlow.js'
+
+test('a background glossary never steals the subtitle editing workspace', () => {
+  assert.equal(canOpenBackgroundGlossaryReview('subtitle-edit'), false)
+  assert.equal(canOpenBackgroundGlossaryReview('glossary'), false)
+  assert.equal(canOpenBackgroundGlossaryReview('assets'), false)
+  assert.equal(canOpenBackgroundGlossaryReview('agent'), true)
+})
 
 test('returns a stable key for a glossary review waiting state', () => {
   const session = {
@@ -36,6 +44,15 @@ test('finds the preferred waiting glossary review session', () => {
 
   assert.equal(findGlossaryReviewSession(sessions, 'agent-2')?.id, 'agent-2')
   assert.equal(findGlossaryReviewSession(sessions, 'missing')?.id, 'agent-1')
+})
+
+test('background reviews do not replace an explicitly selected failed or completed task', () => {
+  const sessions = [{ id: 'review', status: 'waiting', phase: 'review_glossary', question: { glossary_path: 'review.yaml' } }]
+  for (const selectedId of ['failed-task', 'completed-task', 'running-task']) {
+    assert.equal(findGlossaryReviewSession(sessions, selectedId, { allowFallback: false }), null)
+  }
+  assert.equal(findGlossaryReviewSession(sessions, 'review', { allowFallback: false })?.id, 'review')
+  assert.equal(findGlossaryReviewSession(sessions)?.id, 'review')
 })
 
 test('matches only the glossary path belonging to the waiting session', () => {

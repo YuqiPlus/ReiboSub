@@ -1,9 +1,12 @@
 .cache/
+.translation-checkpoints/
 models/
 .env*
 configs/run.yaml
 configs/llm.yaml
 configs/app_settings.yaml
+configs/glossary_memory.json
+configs/ocr_corrections.json
 configs/provider_profiles.yaml
 configs/provider_secrets.yaml
 configs/reibosub.yaml
