@@ -60,6 +60,8 @@ def translate_downloaded_subtitles(
     *,
     glossary: Path | None = None,
     batch_size: int = DEFAULT_BATCH_SIZE,
+    workers: int = 4,
+    resume: bool = True,
     model: str | None = None,
     base_url: str | None = None,
     target_language: str = DEFAULT_TARGET_LANGUAGE,
@@ -86,6 +88,8 @@ def translate_downloaded_subtitles(
         out_srt,
         glossary_path=glossary,
         batch_size=batch_size,
+        workers=workers,
+        resume=resume,
         model=model,
         base_url=base_url,
         target_language=target_language,
@@ -108,6 +112,9 @@ def main(argv=None):
     parser.add_argument("--out", type=Path, default=None, help="Output translated .srt path; default is <source>.zh.srt")
     parser.add_argument("--glossary", type=Path, default=None, help="Task glossary YAML/JSON for names and terms")
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
+    parser.add_argument("--workers", type=int, choices=range(1, 7), default=4,
+                        help="Maximum concurrent subtitle batches (default 4)")
+    parser.add_argument("--no-resume", action="store_true", help="Do not read or write batch checkpoints")
     parser.add_argument("--model", default=None, help="Override LLM_MODEL")
     parser.add_argument("--base-url", default=None, help="Override LLM_BASE_URL")
     parser.add_argument("--target-language", default=DEFAULT_TARGET_LANGUAGE)
@@ -129,6 +136,8 @@ def main(argv=None):
         args.out,
         glossary=args.glossary,
         batch_size=args.batch_size,
+        workers=args.workers,
+        resume=not args.no_resume,
         model=args.model,
         base_url=args.base_url,
         target_language=args.target_language,

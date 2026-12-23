@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from video_translate import web_agent as web
-from video_translate.translation_languages import target_language_code, default_translation_target
+from video_translate.translation_languages import target_language_code, default_translation_target, generated_target_text
 from video_translate.agent import target_captions
 from video_translate.agent.models import AgentSession
 from video_translate.agent.verification import review_semantics
@@ -19,7 +19,8 @@ BILI = 'https://www.bilibili.com/video/BV1GJ411x7h7?p=2'
 YT = 'https://www.youtube.com/watch?v=abcdefghijk'
 
 
-@pytest.mark.parametrize(('value', 'code'), [('英语', 'en'), ('English', 'en'), ('日语', 'ja'), ('korean', 'ko'), ('简体中文', 'zh')])
+@pytest.mark.parametrize(('value', 'code'), [('英语', 'en'), ('English', 'en'), ('日语', 'ja'), ('korean', 'ko'),
+                                           ('简体中文', 'zh'), ('繁体中文','zh-hant'), ('繁體中文','zh-hant'), ('zh-TW','zh-hant')])
 def test_target_language_aliases_and_names(value, code):
     assert target_language_code(value) == code
     assert default_output_path(Path('source.srt'), value).name == f'source.{code}.srt'
@@ -29,13 +30,15 @@ def test_platform_defaults_only_apply_to_new_tasks(monkeypatch):
     monkeypatch.setattr(web, '_AGENT_SESSIONS', {})
     monkeypatch.setattr(web, '_run_agent_async', lambda *a: None)
     bili = web.start_agent_session({'url': BILI})
-    assert bili.payload['source_language'] == 'chinese' and bili.payload['target_language'] == 'en'
+    assert bili.payload['source_language'] == 'auto' and bili.payload['target_language'] == 'zh'
+    assert default_translation_target(BILI) == 'zh'
     yt = web.start_agent_session({'url': YT, 'source_language': 'korean'})
     assert yt.payload['source_language'] == 'korean' and yt.payload['target_language'] == 'zh'
     chosen = web.start_agent_session({'url': BILI, 'source_language': 'japanese', 'target_language': 'ko'})
     assert chosen.payload['source_language'] == 'japanese' and chosen.payload['target_language'] == 'ko'
-    old = web.start_agent_session({'url': BILI}, prepared_task={'id': 'old', 'run_generation': 1})
-    assert old.payload['target_language'] == 'zh'
+    old = web.start_agent_session({'url': BILI, 'source_language':'chinese', 'target_language':'en'},
+                                  prepared_task={'id': 'old', 'run_generation': 1})
+    assert old.payload['source_language']=='chinese' and old.payload['target_language']=='en'
 
 
 def test_chinese_ocr_is_not_final_english_delivery():
@@ -45,7 +48,7 @@ def test_chinese_ocr_is_not_final_english_delivery():
     assert web._agent_should_finish_ocr_without_translation(session)
 
 
-@pytest.mark.parametrize('code', ['zh', 'en', 'ja', 'ko'])
+@pytest.mark.parametrize('code', ['zh', 'zh-hant', 'en', 'ja', 'ko'])
 def test_translation_job_passes_target_and_uses_matching_filename(code, tmp_path, monkeypatch):
     monkeypatch.setattr(web, 'ROOT', tmp_path)
     source = tmp_path / 'source.srt'; source.write_text('1\n00:00:00,000 --> 00:00:01,000\n你好\n')
@@ -58,6 +61,12 @@ def test_translation_job_passes_target_and_uses_matching_filename(code, tmp_path
     result = web.translate_subtitle_job({'source_srt': str(source), 'target_language': code, 'copy_sidecar': False}).result
     assert result['translated_srt'].endswith(f'.{code}.srt')
     assert '--target-language' in seen[0] and result['target_language'] == code
+
+
+def test_chinese_target_converts_generated_text_without_rewriting_other_languages():
+    assert generated_target_text('他们在韩国说话','zh-hant')=='他們在韓國說話'
+    assert generated_target_text('他們在韓國說話','zh')=='他们在韩国说话'
+    assert generated_target_text('他們在韓國說話','ja')=='他們在韓國說話'
 
 
 def test_chinese_glossary_cannot_be_silently_reused_for_english(tmp_path, monkeypatch):

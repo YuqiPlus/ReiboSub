@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import asdict, replace
 import json
 import os
 import re
@@ -12,6 +13,8 @@ import requests
 from video_translate.models import SubtitleCue
 from video_translate.llm_config import load_llm_task_config
 from video_translate.subtitle.srt import read_srt, write_srt
+from video_translate.translation_languages import generated_target_text, target_language_code
+from video_translate.translate import batches
 from video_translate.translate.glossary import Glossary, GlossaryEntry, load_glossary
 from video_translate.utils.text import comparable_text, text_similarity
 
@@ -25,6 +28,8 @@ def translate_srt_with_volcengine(
     *,
     glossary_path: Path | None = None,
     batch_size: int = 40,
+    workers: int = 4,
+    resume: bool = True,
     model: str | None = None,
     api_key: str | None = None,
     base_url: str | None = None,
@@ -64,74 +69,53 @@ def translate_srt_with_volcengine(
 
     cues = read_srt(source_srt)
     glossary = load_glossary(glossary_path)
-    translated: list[SubtitleCue] = []
+    if glossary.corrections:
+        for cid, fix in glossary.corrections.items():
+            if cid > len(cues) or cues[cid-1].text not in (fix["original"], fix["corrected"]):
+                raise ValueError(f"第 {cid} 条原文与已审核纠错不一致，请核对字幕版本")
+            cues[cid-1] = replace(cues[cid-1], text=fix["corrected"])
+    if batch_size < 1:
+        raise ValueError("每批字幕数必须大于 0")
+    groups = [cues[i:i + batch_size] for i in range(0, len(cues), batch_size)]
+    checkpoint = None
+    if resume and len(groups) > 1:
+        # Agent retries use a fresh output filename in the same workspace.
+        # Hash the complete source (including neighbour context) and settings,
+        # never the credentials. Bump the schema when the prompt changes.
+        identity = batches.digest([
+            "translation-v2", endpoint, selected_model, fallback_models, target_language,
+            extra_prompt, ignored_texts or [], batch_size, asdict(glossary),
+            [(cue.index, cue.start, cue.end, cue.text) for cue in cues],
+        ])
+        checkpoint = out_srt.parent / ".translation-checkpoints" / identity
 
-    total_batches = max(1, (len(cues) + batch_size - 1) // batch_size)
-    for batch_index, offset in enumerate(range(0, len(cues), batch_size), start=1):
-        batch = cues[offset : offset + batch_size]
-        print(f"translate_batch: {batch_index}/{total_batches} cues {batch[0].index}-{batch[-1].index}", flush=True)
-        mapping = _request_batch_translation_mapping(
-            batch,
-            glossary=glossary,
-            endpoint=endpoint,
-            api_key=key,
-            model=selected_model,
-            fallback_models=fallback_models,
-            target_language=target_language,
-            ignored_texts=ignored_texts or [],
-            extra_prompt=extra_prompt,
-            batch_label=f"{batch_index}/{total_batches}",
-        )
-        missing = [cue for cue in batch if cue.index not in mapping]
+    def translate(batch, label, instruction=extra_prompt):
+        def request(part, suffix=""):
+            return _request_batch_translation_mapping(
+                part, glossary=glossary, endpoint=endpoint, api_key=key,
+                model=selected_model, fallback_models=fallback_models,
+                target_language=target_language, ignored_texts=ignored_texts or [],
+                extra_prompt=instruction, batch_label=label + suffix, source=cues,
+            )
+
+        mapping = request(batch)
+        missing = [c for c in batch if not mapping.get(c.index, "").strip()]
         if missing:
-            print(
-                f"translate_batch_missing: {batch_index}/{total_batches} retry ids {[cue.index for cue in missing]}",
-                flush=True,
-            )
-            retry_mapping = _request_batch_translation_mapping(
-                missing,
-                glossary=glossary,
-                endpoint=endpoint,
-                api_key=key,
-                model=selected_model,
-                fallback_models=fallback_models,
-                target_language=target_language,
-                ignored_texts=ignored_texts or [],
-                extra_prompt=extra_prompt,
-                batch_label=f"{batch_index}/{total_batches} missing",
-            )
-            mapping.update(retry_mapping)
-            still_missing_cues = [cue for cue in missing if cue.index not in mapping]
-            for missing_cue in still_missing_cues:
-                print(f"translate_single_retry: id {missing_cue.index}", flush=True)
-                mapping.update(
-                    _request_batch_translation_mapping(
-                        [missing_cue],
-                        glossary=glossary,
-                        endpoint=endpoint,
-                        api_key=key,
-                        model=selected_model,
-                        fallback_models=fallback_models,
-                        target_language=target_language,
-                        ignored_texts=ignored_texts or [],
-                        extra_prompt=extra_prompt,
-                        batch_label=f"{batch_index}/{total_batches} single {missing_cue.index}",
-                    )
-                )
-            still_missing = [cue.index for cue in missing if cue.index not in mapping]
-            if still_missing:
-                print(f"translate_batch_still_missing: {still_missing}", flush=True)
-        print(f"translate_batch_done: {batch_index}/{total_batches} mapped {len(mapping)}/{len(batch)}", flush=True)
-        for cue in batch:
-            translated.append(
-                SubtitleCue(
-                    index=cue.index,
-                    start=cue.start,
-                    end=cue.end,
-                    text=mapping.get(cue.index, cue.text),
-                    source_track_id=cue.source_track_id,
-                )
-            )
+            print(f"translate_batch_missing: {label} retry ids {[c.index for c in missing]}", flush=True)
+            mapping.update(request(missing, " missing"))
+            for cue in missing:
+                if not mapping.get(cue.index, "").strip():
+                    print(f"translate_single_retry: id {cue.index}", flush=True)
+                    mapping.update(request([cue], f" single {cue.index}"))
+        return mapping
+
+    mappings = batches.run(groups, translate, workers=workers, checkpoint=checkpoint)
+    translated = [replace(cue, text=mapping[cue.index])
+                  for batch, mapping in zip(groups, mappings) for cue in batch]
+    locked = not (dedupe_translated or dedupe_exact_translated or retime_translated or llm_cleanup_translated)
+    if locked and target_language_code(target_language) in {"zh", "zh-hant"}:
+        translated = _audit_translation_lines(
+            cues, translated, glossary, translate, extra_prompt, workers, checkpoint)
 
     translated = enforce_glossary_translations(
         source_cues=cues,
@@ -200,9 +184,178 @@ def translate_srt_with_volcengine(
     )
 
     translated = strip_plain_sentence_periods(translated)
+    code=target_language_code(target_language)
+    if code in {'zh','zh-hant'}:
+        translated=[SubtitleCue(c.index,c.start,c.end,generated_target_text(c.text,code)) for c in translated]
+        if locked:
+            translated = _stabilize_continuous_lines(cues, translated, glossary)
 
+    for cid, fix in glossary.corrections.items():
+        if fix["translation"]:
+            src = cues[cid-1]
+            matches = [j for j, t in enumerate(translated) if (t.start, t.end) == (src.start, src.end)]
+            if len(matches) != 1:
+                raise ValueError(f"第 {cid} 条已被合并或改轴，无法安全写入指定译文")
+            j, = matches
+            translated[j] = replace(translated[j], text=fix["translation"])
     write_srt(translated, out_srt)
     return out_srt
+
+
+def dialogue_collisions(original, draft):
+    """Two independent Korean lines translated identically need a local check, not deletion."""
+    from difflib import SequenceMatcher
+    from video_translate.agent.chinese_layout import is_caption
+    src, dst = original.splitlines(), draft.splitlines()
+    conflicts = set()
+    if len(src) != len(dst):
+        return conflicts
+    for j, line in enumerate(dst):
+        for i in range(j):
+            if any(is_caption(s) for s in (src[i], src[j], line, dst[i])):
+                continue
+            x, y = comparable_text(src[i]), comparable_text(src[j])
+            if (min(len(x),len(y)) >= 4 and comparable_text(line)
+                    and comparable_text(line) == comparable_text(dst[i])
+                    and (SequenceMatcher(None,x,y).ratio() < .64 or
+                         (x != y and min(len(x),len(y)) <= 5))):
+                conflicts.update((i,j))
+    return conflicts
+
+
+def _audit_translation_lines(source, target, glossary, translate, prompt, workers, checkpoint):
+    """Recheck only damaged roles, split rows and missing approved terms, once."""
+    from video_translate.agent.chinese_layout import is_caption
+
+    bindings = glossary.line_bindings()
+    requirements, suspects, collisions = {}, [], set()
+
+    def valid(cid, text):
+        lines = text.splitlines()
+        rules = requirements[cid]
+        return len(lines) == len(rules) and all(
+            bool(line.strip()) and is_caption(line) == rule["caption"]
+            and all(comparable_text(name) in comparable_text(line) for name in rule["names"])
+            for line, rule in zip(lines, rules))
+
+    for src, dst in zip(source, target):
+        if src.index in glossary.corrections:
+            continue
+        requirements[src.index] = [
+            {"caption": is_caption(s), "names": bindings(s)} for s in src.text.splitlines()]
+        if dialogue_collisions(src.text, dst.text):
+            collisions.add(src.index)
+        if not valid(src.index, dst.text) or src.index in collisions:
+            suspects.append(src)
+    if not suspects:
+        return target
+
+    def check(group, label):
+        rules = {c.index: requirements[c.index] for c in group}
+        instruction = (prompt + "\n局部复核：原译有漏名或错行。每个id按以下数组逐行完整翻译，"
+                       "行数和顺序必须严格相同，即使另一行或邻句已出现也不能省略。"
+                       "caption=true整行用[]；false禁止加[]。names为该行必须保留的审核译名。"
+                       "同一行内绝对不能换行。不同发言被误译成同一句时，逐行恢复各自含义；"
+                       "确实重复说了同一句则保持重复。不要补充原文之外的信息。"
+                       + json.dumps(rules, ensure_ascii=False))
+        return translate(group, "audit " + label, instruction)
+
+    groups = []
+    for cue in suspects:
+        if not groups or len(groups[-1]) >= 12 or cue.start - groups[-1][-1].end > 10:
+            groups.append([])
+        groups[-1].append(cue)
+    cache = checkpoint / batches.digest(["line-audit-v2", [c.index for c in suspects]]) if checkpoint else None
+    results = batches.run(groups, check, workers=workers, checkpoint=cache, stage="translation_audit")
+    candidates = {cid: text for batch in results for cid, text in batch.items()}
+    approved = {}
+    for src, dst in zip(source, target):
+        cid = src.index
+        if cid not in candidates:
+            continue
+        candidate = candidates[cid]
+        # Don't expand one natural sentence into repeated speech, or force
+        # a fragment of a word onto its own line just to match the row count.
+        original = src.text.splitlines()
+        draft = dst.text.splitlines()
+        repaired = candidate.splitlines()
+        if len(original) == len(draft) and not valid(cid, candidate):
+            # The model sometimes styles unbracketed quotations as captions.
+            # Undo only a single unambiguous outer wrapper on an aligned row.
+            candidate = "\n".join(
+                b[1:-1].strip() if not re.search(r"[\[\]【】]", a)
+                and re.fullmatch(r"\[[^\[\]]+\]", b) else b
+                for a, b in zip(original, draft))
+            repaired = candidate.splitlines()
+        if not valid(cid, candidate) or dialogue_collisions(src.text, candidate):
+            continue
+        if len(draft) < len(original) and not any(map(is_caption, original)):
+            keys = [comparable_text(s) for s in repaired]
+            if (len(keys) != len(set(keys)) or any(len(k) < 2 for k in keys)
+                    or any(len(comparable_text(s)) < 4 for s in original)):
+                continue
+        approved[cid] = candidate
+    print(f"translation_audit: accepted {len(approved)}/{len(suspects)} "
+          f"unresolved={[c.index for c in suspects if c.index not in approved]}", flush=True)
+    return [replace(c, text=approved[c.index]) if c.index in approved else c for c in target]
+
+
+def _stabilize_continuous_lines(source, target, glossary):
+    """Keep a continuous line stable when another track appears or disappears."""
+    from collections import Counter
+    from video_translate.agent.chinese_layout import is_caption
+
+    if len(source) != len(target):
+        return target
+    active = {}
+    runs = []
+    lines = [cue.text.splitlines() for cue in target]
+    for i, cue in enumerate(source):
+        if i and abs(source[i - 1].end - cue.start) > .0011:
+            active = {}
+        original = cue.text.splitlines()
+        if (len(original) != len(lines[i]) or cue.index in glossary.corrections or
+                any(is_caption(a) != is_caption(b) for a, b in zip(original, lines[i]))):
+            active = {}
+            continue
+        current = {}
+        for slot, text in enumerate(original):
+            # Don't unify separate short responses, lyrics repeated in place
+            # or multiple speakers with the same words.
+            if original.count(text) > 1 or (not is_caption(text) and len(comparable_text(text)) < 5):
+                continue
+            if text not in active:
+                runs.append([])
+                active[text] = runs[-1]
+            run = current[text] = active[text]
+            run.append((i, slot))
+        active = current
+    changed = 0
+    for run in runs:
+        if len(run) < 2 or len({source[i].text for i, _ in run}) < 2:
+            continue
+        if len({lines[i][slot] for i, slot in run}) < 2:
+            continue
+        # Prefer a standalone translation over a line that might have
+        # borrowed content from a neighbour. Don't displace a reviewed name.
+        i, slot = run[0]
+        original = source[i].text.splitlines()[slot]
+        terms = [e.zh for e in glossary.entries if e.matches(original)]
+        durations = Counter()
+        standalone = set()
+        for i, slot in run:
+            value = lines[i][slot]
+            durations[value] += round(1000 * (source[i].end - source[i].start))
+            if len(lines[i]) == 1:
+                standalone.add(value)
+        winner = max(durations, key=lambda value: (
+            sum(term in value for term in terms), value in standalone, durations[value]))
+        for i, slot in run:
+            changed += lines[i][slot] != winner
+            lines[i][slot] = winner
+    if changed:
+        print(f"translate_stabilized: {changed} lines", flush=True)
+    return [replace(c, text="\n".join(row)) for c, row in zip(target, lines)]
 
 
 
@@ -892,20 +1045,31 @@ def _build_payload(
     if extra_prompt.strip():
         rules.append(f"额外要求：{extra_prompt.strip()}")
 
+    from video_translate.hybrid23.greetings import EXAMPLES, short_reply
+    if any(short_reply(line) for cue in cues for line in cue.text.splitlines()):
+        rules.append(EXAMPLES + "示例仅说明语境，不是本片证据。只使用指定目标语言。")
+    if context.get("before") or context.get("after"):
+        rules.append("context.before/after 是本批前后原文，仅供判断指代、语气和断句，"
+                     "绝不输出或拼入本批。只翻译 subtitles 的 id，每个恰好一次。")
+    rules.append("同一句原文持续显示时译法必须一致。逐条保留同屏配字和对白，"
+                 "整行 [配字] 译后仍单独成行，不要因相邻条重复而省略或串行。")
     user = {
         "context": context,
         "ignored_texts": ignored_texts,
         "rules": rules,
         "subtitles": subtitles,
     }
-    return {
+    payload = {
         "model": model,
         "messages": [
             {"role": "system", "content": system},
-            {"role": "user", "content": json.dumps(user, ensure_ascii=False)},
+            {"role": "user", "content": json.dumps(user, ensure_ascii=False, separators=(",", ":"))},
         ],
         "temperature": 0.2,
     }
+    if model.startswith("doubao-seed-2-1-"):
+        payload["thinking"] = {"type": "disabled"}
+    return payload
 
 
 def _print_glossary_context(context: dict[str, Any]) -> None:
@@ -935,12 +1099,35 @@ def _request_batch_translation_mapping(
     extra_prompt: str,
     batch_label: str,
     fallback_models: list[str] | tuple[str, ...] = (),
+    source: list[SubtitleCue] | None = None,
 ) -> dict[int, str]:
-    context = glossary.to_context([cue.text for cue in batch])
+    before, after = [], []
+    if source:
+        start, end = batch[0].index - 1, batch[-1].index
+        before = [c.text for c in source[max(0, start - 3):start] if batch[0].start - c.end <= 10]
+        after = [c.text for c in source[end:end + 3] if c.start - batch[-1].end <= 10]
+    context = glossary.translation_context([*before, *(cue.text for cue in batch), *after])
+    if before or after:
+        context.update(before=before, after=after)
     _print_glossary_context(context)
     payload = _build_payload(batch, context, model, target_language, ignored_texts, extra_prompt)
     try:
-        return _request_translation_mapping(endpoint, api_key, payload, batch_label, max_attempts=1)
+        # Keep timeout splitting/fallback, but back off on provider congestion
+        # instead of splitting one overloaded request into several more.
+        for attempt in range(1, 4):
+            try:
+                mapping = _request_translation_mapping(endpoint, api_key, payload, batch_label, max_attempts=1)
+                break
+            except RuntimeError as exc:
+                response = getattr(exc.__cause__, "response", None)
+                status = getattr(response, "status_code", None)
+                if attempt == 3 or status not in {429, 500, 502, 503, 504}:
+                    raise
+                retry_after = response.headers.get("Retry-After", "")
+                seconds = min(int(retry_after), 60) if retry_after.isdigit() else 2 ** attempt
+                print(f"translate_rate_retry: {batch_label} status={status} wait={seconds}s", flush=True)
+                time.sleep(seconds)
+        return {cue.index: mapping[cue.index] for cue in batch if cue.index in mapping}
     except (requests.Timeout, requests.ConnectionError) as exc:
         remaining_fallbacks = list(fallback_models)
         if remaining_fallbacks:
@@ -960,6 +1147,7 @@ def _request_batch_translation_mapping(
                 ignored_texts=ignored_texts,
                 extra_prompt=extra_prompt,
                 batch_label=f"{batch_label} fallback {fallback_model}",
+                source=source,
             )
         if len(batch) <= 1:
             raise
@@ -981,6 +1169,7 @@ def _request_batch_translation_mapping(
             ignored_texts=ignored_texts,
             extra_prompt=extra_prompt,
             batch_label=f"{batch_label}a",
+            source=source,
         )
         mapping.update(
             _request_batch_translation_mapping(
@@ -994,6 +1183,7 @@ def _request_batch_translation_mapping(
                 ignored_texts=ignored_texts,
                 extra_prompt=extra_prompt,
                 batch_label=f"{batch_label}b",
+                source=source,
             )
         )
         return mapping
@@ -1113,8 +1303,16 @@ def _parse_translation_mapping(content: str) -> dict[int, str]:
             continue
         raw_id = item.get("id") or item.get("index")
         raw_text = item.get("zh") or item.get("text") or item.get("translation")
-        if raw_id is not None and raw_text is not None:
-            mapping[int(raw_id)] = str(raw_text)
+        if not isinstance(raw_text, str) or not str(raw_id).isdecimal():
+            continue
+        raw_text = raw_text.replace("\r\n", "\n").strip()
+        if not raw_text or re.search(r"\n\s*\n|\x00|\r", raw_text):
+            # A blank line would start another SRT block. Retry only this id.
+            continue
+        cid = int(raw_id)
+        if cid in mapping and mapping[cid] != raw_text:
+            raise ValueError(f"conflicting translations for id {cid}")
+        mapping[cid] = raw_text
     return mapping
 
 
