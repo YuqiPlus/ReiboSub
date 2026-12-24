@@ -159,6 +159,10 @@ def fuse(screen, cues, reviewer=None, *, context=None):
                 omitted.update(c["witnesses"][1:])
                 c["applied"] = True
     combined = [dict(r) for r in rows if r["order"] not in omitted]
+    tracks = {r["order"]: r["ids"] for r in combined}
+    for check in checks:
+        if check["status"] == "covered":
+            check["spoken_tracks"] = [tracks[n] for n in check["witnesses"] if n in tracks]
     visible = {i for r in combined for i in r["ids"]}
     spans = [dict(s) for s in screen["spans"] if s["id"] in visible]
     for row in combined:
@@ -236,8 +240,10 @@ def main(argv=None):
     if context and speech:
         from .crosscheck import audit
         from .editorial import source_review
+        from .reply_guard import audit as review_replies
         result = audit(result, context)
         if args.video:
+            result = review_replies(result, speech, args.video, context.ask)
             result = source_review(result, speech, args.video, root)
     result["dialogue_audit"]["sha256"] = hashlib.sha256(args.asr.read_bytes()).hexdigest()
     save(args.out, result)
