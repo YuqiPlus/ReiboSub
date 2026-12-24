@@ -5399,8 +5399,13 @@ def _prepare_agent_subtitle_delivery(session: AgentSession, values: dict[str, An
         if video and not session.payload.get('segmented_experiment'):
             base = video.with_name(f'{video.stem}.{language}.srt')
         try:
-            published = export_playback(source, base, version=session.id)
+            layout = context.get('scene_layout') or {}
+            if layout.get('path'):
+                _ensure_under_root(Path(layout['path']).resolve())
+            published = export_playback(source, base, version=session.id, layout=layout)
             result.update(published)
+            if layout.get('warning'):
+                result['playback_warning'] = layout['warning']
         except Exception as exc:
             result['playback_warning'] = '稳定排版失败，普通字幕已保留。'
             _agent_log(session.id, f'playback_export_failed: {type(exc).__name__}')

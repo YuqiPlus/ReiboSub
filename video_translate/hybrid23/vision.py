@@ -215,7 +215,8 @@ class VisualReview:
             from .crosscheck import role_panel, inspect_panel
             from .editorial import picture_panel
             from .greetings import panel as greeting_panel
-            panel, prompt = {"greeting": greeting_panel, "editorial": picture_panel, "single": single, "ticker": ticker, "sequence": montage,
+            from video_translate.agent.scene_layout import panel as scene_panel
+            panel, prompt = {"scene_layout": scene_panel, "greeting": greeting_panel, "editorial": picture_panel, "single": single, "ticker": ticker, "sequence": montage,
                              "flash": flash, "role": flash, "content": content_panel, "spoken": content_panel,
                              "continuity": continuity_panel, "caption_context": context_panel,
                              "verify_content": verify_panel, "verify_dialogue": verify_panel,
@@ -229,7 +230,9 @@ class VisualReview:
             raise ValueError("Unable to encode visual evidence")
         url = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()
         content = [{"type": "image_url", "image_url": {"url": url}}]
-        if kind == "spoken":
+        if kind == "scene_layout":
+            content.append({"type":"text","text":json.dumps({k:item[k] for k in ("times","rows","states","near")}, ensure_ascii=False)})
+        elif kind == "spoken":
             from .crosscheck import READ_LINE
             prompt = READ_LINE
         elif kind == "verify_dialogue":

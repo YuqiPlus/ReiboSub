@@ -1663,6 +1663,23 @@ class Runtime:
             delivery_source,delivery_target,delivery_meta=self.delivery_inputs()
             result={'source_srt':delivery_source,'translated_srt':delivery_target,**delivery_meta,'delivery_preview':False,'autonomous_audit':str(self.path),
                 'quality_warning':'这是经过自动检查的字幕稿，不是人工逐字核准。','title':s['probe'].get('title',''),**self.video_context()}
+            selected=self.selected()
+            if (selected.get('pipeline')=='hybrid23' and s.get('media')
+                    and selected.get('trace') and selected.get('speech_timing')
+                    and target_language_code(s.get('target_language')) in ('zh','zh-hant')):
+                try:
+                    from video_translate.agent.scene_layout import prepare
+                    from video_translate.translate.glossary import load_glossary
+                    protected=set(selected.get('patched_ids',())) | set(selected.get('protected_ids',()))
+                    if glossary_approved(s):
+                        protected.update(load_glossary(Path(s['glossary_review']['snapshot_path'])).corrections)
+                    result['scene_layout']=prepare(dict(selected,media=s['media']),s['translated'],
+                         self.root/('layout-'+self.verification_fingerprint()[:16]),protected,
+                         delivery_path=delivery_target,omitted=delivery_meta.get('suppressed_cue_ids',()))
+                except (OSError, ImportError, RuntimeError, ValueError, TypeError, KeyError):
+                    result['scene_layout']={'warning':'场景排版不可用，使用稳定排版。'}
+                if s['verification'].get('input_fingerprint')!=self.verification_fingerprint():
+                    raise ValueError('场景排版期间字幕已变化，请重新验收。')
             if s.get('segmented_experiment'):
                 result['quality_warning']='分段实验稿，按已核查的区间输出；未确认的音画区间见分段报告，不代表整片无遗漏。'
             if s.get('local_translation_review'):
@@ -2005,12 +2022,16 @@ class Runtime:
         indexes=sorted(set(indexes)|{i for i,c in enumerate(a) if c.index in parent_ids})
         farewells=set(editorial.get('farewell_ids',()))
         consolidated=set(editorial.get('sentence_overlap',{}).get('changed',()))
+        consolidated.update(editorial.get('playback_review',{}).get('changed',()))
+        composed=set(editorial.get('screen_composition',{}).get('changed',()))
         def context_at(i):
             item={'id':a[i].index,'source':a[i].text,'zh':b[i].text}
             if a[i].index in farewells:
                 item['scene_evidence']='独立看帧确认告别挥手、切换场景，且同期无否定词支持。孤立短句按告别意图翻译，未确认原音拼写。'
             if a[i].index in consolidated:
                 item['scene_evidence']='画面分行与同期语音已按整句跨轨去重。结合邻句检查内容，勿要求重复展示同一次发言；独立插话和配字仍须保留。'
+            if a[i].index in composed:
+                item['scene_evidence']='画面排版断行已按中文整句重排，画面补充信息用中括号，已由同期对白完整表达的部分无需重复。勿还原物理断行。'
             return item
         pairs=[{**context_at(i),'context_before':[context_at(j) for j in range(max(0,i-3),i)],
                 'context_after':[context_at(j) for j in range(i+1,min(len(a),i+4))]} for i in indexes]
