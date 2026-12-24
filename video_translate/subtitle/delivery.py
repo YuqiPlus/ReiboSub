@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+from dataclasses import replace
 import os
 from pathlib import Path
 import tempfile
@@ -30,23 +32,46 @@ def copy_delivery_file(source: Path, destination: Path, *, version: str) -> Path
     raise FileExistsError('字幕副本目标已有不同内容，未覆盖旧文件。')
 
 
-def export_playback(source: Path, base: Path, *, version: str) -> dict[str, str]:
+def export_playback(source: Path, base: Path, *, version: str, layout=None) -> dict[str, str]:
     """Publish one standard SRT. Only add ASS if continuing lines need reserved space."""
-    from video_translate.agent.stable_lanes import FILLER, stable_ass, stable_srt
+    from video_translate.agent.stable_lanes import FILLER, stable_ass, stable_srt, verify_rendered
     from video_translate.subtitle.srt import read_srt
 
     cues = read_srt(source)
+    result = {}
+    if layout and layout.get('path'):
+        try:
+            plan = Path(layout['path']).read_bytes()
+            if (layout.get('sha256') != hashlib.sha256(source.read_bytes()).hexdigest()
+                    or layout.get('plan_sha256') != hashlib.sha256(plan).hexdigest()):
+                raise ValueError('字幕或排版方案已更新')
+            layout_data = json.loads(plan)
+            changes = layout_data['changes']
+            if not isinstance(changes, dict) or any(not isinstance(t,str) or not t.strip() for t in changes.values()):
+                raise ValueError('无效排版')
+            stitch = set(layout_data.get('stitch_ms', []))
+            display = []
+            for c in cues:
+                text = changes.get(str(c.index), c.text)
+                if (display and round(c.start * 1000) in stitch
+                        and display[-1].end == c.start and display[-1].text == text):
+                    display[-1] = replace(display[-1], end=c.end)
+                else:
+                    display.append(replace(c, text=text))
+            cues = display
+        except (OSError,ValueError,KeyError,TypeError):
+            result['playback_warning'] = '场景排版记录缺失或与当前字幕不匹配，已使用稳定排版。'
     rendered = stable_srt(cues)
     # The planner rejects existing fillers. A new one means a row would
     # otherwise move when a different subtitle appears or disappears below it.
     fixed = FILLER in rendered
     in_project = base.resolve() != source.resolve()
-    result = {}
     with tempfile.TemporaryDirectory(prefix='.playback-', dir=base.parent) as folder:
         standard = source
         if rendered != source.read_text(encoding="utf-8-sig"):
             standard = Path(folder) / 'standard.srt'
             standard.write_text(rendered, encoding='utf-8-sig')
+        verify_rendered(cues, standard)
         if in_project:
             result['translated_sidecar'] = str(copy_delivery_file(standard, base, version=version))
         elif standard != source:
@@ -58,6 +83,7 @@ def export_playback(source: Path, base: Path, *, version: str) -> dict[str, str]
         try:
             temporary = Path(folder) / 'fixed.ass'
             temporary.write_text(stable_ass(cues), encoding='utf-8-sig')
+            verify_rendered(cues, temporary)
             destination = base.with_suffix('.固定轨道.ass')
             result['playback_ass'] = str(copy_delivery_file(temporary, destination, version=version))
         except (ValueError, OSError):

@@ -8,12 +8,36 @@ from itertools import combinations
 from pathlib import Path
 
 from video_translate.hybrid23.layout import event, header, srtstamp, wrap
-from video_translate.subtitle.srt import LANE_FILLER as FILLER, read_srt
+from video_translate.subtitle.srt import LANE_FILLER as FILLER
+from video_translate.subtitle.srt import read_srt
+
 from .chinese_layout import is_caption
 
 DEFAULT_FONT_SIZE = 72
 BASE_Y = 985
 HALF_HEIGHT = 540
+SHORT_MS = 500
+
+
+def lifetimes(cues):
+    """A continuing line can span many cue boundaries; preserve duplicate occurrences."""
+    live = {}
+    runs = []
+    for i, c in enumerate(cues):
+        a, b = round(c.start * 1000), round(c.end * 1000)
+        counts = Counter()
+        current = {}
+        for line in c.text.splitlines():
+            key = (line, counts[line])
+            counts[line] += 1
+            run = live.get(key)
+            if not run or run["end"] != a:
+                run = {"text": line, "start": a, "first": i, "occurrence": key[1]}
+                runs.append(run)
+            run.update(end=b, last=i)
+            current[key] = run
+        live = current
+    return runs
 
 
 def _capacity(font_size):
@@ -45,6 +69,13 @@ def plan(cues, *, wrap_at=None, capacity=None):
     """Find a compact sequence of layouts, not an unbounded stack of historical lines."""
     if capacity is None:
         capacity = _capacity(DEFAULT_FONT_SIZE)
+    # A late lane change can look like a new subtitle even if the text never
+    # disappeared. Budget movement against the whole line, not the cue slice.
+    cues = list(cues)
+    boundaries = {}
+    for run in lifetimes(cues):
+        for i in range(run["first"], run["last"] + 1):
+            boundaries[i, run["text"], run["occurrence"]] = run["start"], run["end"]
     steps = []
     costs = {(): (0, 0)}
     previous, last_end = {}, 0
@@ -60,7 +91,9 @@ def plan(cues, *, wrap_at=None, capacity=None):
         current, counts = {}, Counter()
         for line in sorted(lines, key=lambda s: not is_caption(s)):
             key = (line, counts[line])
-            current[key] = wrap(line, wrap_at) if wrap_at else [line]
+            # Column widths were already budgeted across the whole scene.
+            columns = line.startswith("\u2060") and line.endswith("\u2060")
+            current[key] = wrap(line, wrap_at) if wrap_at and not columns else [line]
             counts[line] += 1
         # Keep the relative order of continuing lines if the input flips them.
         carried = iter(key for key in previous if key in current)
@@ -69,7 +102,10 @@ def plan(cues, *, wrap_at=None, capacity=None):
         height = sum(sizes)
         if height > capacity:
             raise ValueError(f"同屏需要 {height} 行，超过下半屏可用的 {capacity} 行")
-        carried_slots = [(previous[k], j, is_caption(k[0]))
+        def near_edge(key, start=start):
+            a, b = boundaries[len(steps), key[0], key[1]]
+            return min(start - a, b - start) <= SHORT_MS
+        carried_slots = [(previous[k], j, is_caption(k[0]), near_edge(k))
                          for j,k in enumerate(order) if k in previous]
         new_costs, parents = {}, {}
         for placement in _positions(sizes, capacity):
@@ -80,11 +116,11 @@ def plan(cues, *, wrap_at=None, capacity=None):
             best = None
             for prev, (jumps, cost) in costs.items():
                 penalty = cost + whitespace
-                for left, right, caption in carried_slots:
+                for left, right, caption, transient in carried_slots:
                     distance = abs(prev[left] - placement[right])
                     if distance:
                         jumps += int(caption)
-                        penalty += 10000 + distance * 2000
+                        penalty += 10000 + distance * 2000 + 100000 * transient
                 rank = (jumps, penalty)
                 if best is None or rank < best:
                     best, parents[placement] = rank, prev
@@ -144,6 +180,30 @@ def stable_ass(cues, font_size=DEFAULT_FONT_SIZE):
             raise ValueError("字幕时长低于 ASS 精度")
         parts.append(line)
     return "".join(parts)
+
+
+def verify_rendered(cues, path):
+    """Check actual exported time ranges, text and occupied lanes before publishing."""
+    data = path.read_text(encoding="utf-8-sig")
+    if path.suffix.lower() == ".ass":
+        fs = DEFAULT_FONT_SIZE
+        _, tracks = plan(cues, wrap_at=round(1740 / fs), capacity=_capacity(fs))
+        expected = Counter(event(r.start, r.end, 960, BASE_Y - (fs + 6) * r.lane, r.text).rstrip("\n")
+                           for r in tracks)
+        actual = Counter(s for s in data.splitlines() if s.startswith("Dialogue:"))
+        if actual != expected:
+            raise ValueError("固定轨道 ASS 与复核后的时间、位置或文字不符")
+        return
+    frames, _ = plan(cues)
+    blocks = data.rstrip("\n").split("\n\n")
+    if len(blocks) != len(frames):
+        raise ValueError("SRT 排版状态数不符")
+    for block, (start, end, live) in zip(blocks, frames):
+        _, stamp, *lines = block.splitlines()
+        actual = {i: line for i, line in enumerate(reversed(lines)) if line != FILLER}
+        if (stamp != f"{srtstamp(start)} --> {srtstamp(end)}"
+                or actual != {r.lane: r.text for r in live}):
+            raise ValueError("SRT 与复核后的时间、位置或文字不符")
 
 
 def main():
