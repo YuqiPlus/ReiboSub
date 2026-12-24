@@ -48,7 +48,7 @@ def _read(a, b, live, src, dst):
     return slots if start == len(lines) else None
 
 
-def collect(timeline, original, target, speech, locked=()):
+def collect(timeline, original, target, speech, locked=(), *, composition=False):
     """Use the full lifetime, not just the final frame with all lines visible."""
     if not len(timeline) == len(original) == len(target):
         return []
@@ -99,11 +99,23 @@ def collect(timeline, original, target, speech, locked=()):
         voices = [
             dict(v, id=rows[k]["cue"], order=k) for k in voice_keys if (v := read(k))
         ]
-        if not voices:
+        if composition:
+            # Physical wrapping is only reversible over a single, stable block.
+            # Do not rely on partial projection or borrow another speaker's line.
+            if (
+                len(voice_keys) != len(voices)
+                or len(keys) == 1 and not voices
+                or any(
+                    any(rows[k]["role"] == "D" and k not in keys + voice_keys for k in slots[i])
+                    for i in indices
+                )
+            ):
+                continue
+        elif not voices:
             continue
         ko = "".join(s["ko"] for s in screen)
         zh = comparable_text("".join(s["zh"] for s in screen))
-        if len(keys) == 1 and not any(
+        if not composition and len(keys) == 1 and not any(
             sim(ko, v["ko"]) >= 0.45
             or zh in comparable_text(v["zh"])
             or SequenceMatcher(None, zh, comparable_text(v["zh"])).ratio() >= 0.57
@@ -137,7 +149,7 @@ def collect(timeline, original, target, speech, locked=()):
     return result
 
 
-def inspect(items, root):
+def inspect(items, root, *, prompt=PROMPT, prefix="sentence", numeric_strings=False):
     from scripts.asr_review_agent import llm_json
 
     def ask(batch):
@@ -148,9 +160,9 @@ def inspect(items, root):
         try:
             reply = llm_json(
                 root,
-                "sentence-" + str(batch[0]["id"]),
+                prefix + "-" + str(batch[0]["id"]),
                 "asr_correction",
-                PROMPT,
+                prompt,
                 {"items": data},
             )
         except (ValueError, TypeError, RuntimeError, OSError, KeyError):
@@ -163,8 +175,8 @@ def inspect(items, root):
                 v
                 for v in votes
                 if isinstance(v, dict)
-                and type(v.get("id")) is int
-                and v["id"] == item["id"]
+                and ((type(v.get("id")) is int and v["id"] == item["id"])
+                     or (numeric_strings and v.get("id") == str(item["id"])))
             ]
             if len(found) == 1:
                 item["vote"] = found[0]

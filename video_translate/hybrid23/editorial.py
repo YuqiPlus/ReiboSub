@@ -10,6 +10,7 @@ import re
 from .caption_consistency import display_rows
 from .evidence import norm
 from .layout import paired_states
+from .role_ledger import bindings, protected_indices
 
 
 PROMPT = """你是韩国综艺字幕编辑。每项 screen 是同起同止的整块画面文字，voice 是同期保留的语音，
@@ -26,13 +27,14 @@ distinct：另一人的真实发言、抢话、问答。无法确认或同块混
 def blocks(trace, speech):
     """Collect all OCR dialogue lifetimes, including split and multi-speaker slices."""
     timeline = paired_states(display_rows(trace))
+    spoken = bindings(trace)
     groups = defaultdict(list)
     voices = defaultdict(dict)
     for i, (_, _, live) in enumerate(timeline):
         for r in live:
             if r['role'] != 'D' or r.get('source'):
                 continue
-            key = (r['a'], r['b'])
+            key = (r['a'], r['b'], r['order'] in spoken)
             if not groups[key] or groups[key][-1][0] != i:
                 groups[key].append((i, []))
             groups[key][-1][1].append(r)
@@ -41,21 +43,24 @@ def blocks(trace, speech):
                     voices[key][v['cue']] = v['t']
     checks = trace.get('dialogue_audit', {}).get('checks', [])
     items = []
-    for (a, b), slices in groups.items():
+    for (a, b, is_spoken), slices in groups.items():
         rows = slices[0][1]
-        voice = voices[a, b]
+        voice = voices[a, b, is_spoken]
         item = dict(id=len(items)+1, start=a, end=b, orders=[r['order'] for r in rows],
                     tracks=[r['ids'] for r in rows],
                     screen=[r['t'] for r in rows], voice=list(voice.values()),
                     slices=[i for i,_ in slices],
                     near=[c['t'] for c in checks if c['a'] < b+3600 and c['b'] > a-3600
                           and c['id'] not in voice][:7])
+        item['spoken_for'] = [spoken[r['order']] for r in rows if r['order'] in spoken]
         for k in ('q', 'wh'):
             item[k] = ' '.join(t.strip() for l,h,t,*_ in speech.get(k, [])
                                if a-120 <= (l+h)/2 <= b+120)[:300]
         # Already covered, with an identical complete audio transcription
         # and no other live voice: no competing role to adjudicate.
-        if not voice and any(c.get('status')=='covered' and c['a'] < b and a < c['b']
+        if item['spoken_for']:
+            item['semantic'] = dict(role='spoken',confidence=100,reason='该轨承载已匹配发言，后续接话不改变原角色')
+        elif not voice and any(c.get('status')=='covered' and c['a'] < b and a < c['b']
                              and norm(c['t'])==norm(''.join(item['screen'])) for c in checks):
             item['semantic'] = dict(role='spoken',confidence=100,reason='同期原话逐字相同')
         items.append(item)
@@ -162,6 +167,8 @@ def needs_picture(item):
 
 def verdict(item):
     """Changing a role must never hide a voice or turn its sole transcript into a caption."""
+    if item.get('spoken_for'):
+        return 'spoken'
     pic = item.get('second_view') or item.get('picture', {})
     text = [item[k] for k in ('semantic','accept') if k in item]
     if not any(v['role'] == 'caption' for v in text):
@@ -304,6 +311,9 @@ def delivery_review(trace, speech, video, root, original, target, protected=(), 
     classify(frames,visual,stage='picture',size=3)
     alternate_views(items,visual)
     changes = project(timeline,items,original,target,protected)
+    # Coverage deliberately removed the matching ASR copy. The surviving
+    # line is a dialogue witness, not a duplicate of the following speaker.
+    protected = set(protected) | protected_indices(timeline, original, bindings(trace))
     from . import greetings
     from .vision import VisualReview
     from scripts.asr_review_agent import llm_json
@@ -324,6 +334,11 @@ def delivery_review(trace, speech, video, root, original, target, protected=(), 
                                       set(protected)|set(changes)|set(corrections))
     sentence_overlap.inspect(groups,root)
     duplicates = sentence_overlap.apply(groups,target,role_checks=items)
+    from video_translate.agent import screen_composition
+    composition, layouts = screen_composition.review(
+        timeline, original, target, speech,
+        set(protected) | set(changes) | set(corrections) | set(duplicates),
+        root, role_checks=items)
     missing = {i['id'] for i in pending if 'accept' not in i}
     missing.update(i['id'] for i in items if 'semantic' not in i or
                    needs_picture(i) and 'picture' not in i)
@@ -336,10 +351,27 @@ def delivery_review(trace, speech, video, root, original, target, protected=(), 
     report['farewell_ids'] = sorted(corrections)
     report['sentence_overlap'] = dict(checked=len(groups), changed=sorted(duplicates),
                                       counts=dict(Counter(g['status'] for g in groups)))
-    write_json_atomic(path, dict(report, blocks=items, greeting_review=greetings_log,
-                                 sentence_groups=groups))
+    captions = {n for g in layouts if g['status'] in ('compact','caption')
+                for n in g['changed']}
+    report['changed'] = sorted(set(changes) | captions)
+    report['screen_composition'] = dict(checked=len(layouts), changed=sorted(composition),
+                                       counts=dict(Counter(g['status'] for g in layouts)))
     changes.update(corrections)
     changes.update(duplicates)
+    changes.update(composition)
+    from dataclasses import replace
+    from video_translate.agent import playback_review
+    from video_translate.agent.chinese_layout import is_caption
+    displayed = [replace(c,text=changes.get(c.index,c.text)) for c in target]
+    final_edits, playback = playback_review.review(
+        timeline, original, displayed, speech, set(protected) | set(corrections), root)
+    changes.update(final_edits)
+    report['changed'] = sorted(set(report['changed']) | {
+        n for n,text in final_edits.items() if any(is_caption(t) for t in text.splitlines())})
+    report['playback_review'] = dict(checked=len(playback), changed=sorted(final_edits),
+                                    counts=dict(Counter(g['status'] for g in playback)))
+    write_json_atomic(path, dict(report, blocks=items, greeting_review=greetings_log,
+                                 sentence_groups=groups, screen_layouts=layouts, playback=playback))
     report['path'] = str(path)
     return changes, report
 

@@ -62,6 +62,8 @@ def test_duplicate_votes_and_text_injection_cannot_edit_speech():
 
 
 def test_acceptance_recovers_missed_overlay_and_checks_later_edits(tmp_path,monkeypatch):
+    from scripts import asr_review_agent
+    monkeypatch.setattr(asr_review_agent, "llm_json", lambda *args: {"decisions":[]})
     trace,_,_,src,zh=evidence()
     def decide(stage,batch):
         role='spoken' if stage=='semantic' else 'caption'
