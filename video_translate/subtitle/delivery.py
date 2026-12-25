@@ -50,11 +50,19 @@ def export_playback(source: Path, base: Path, *, version: str, layout=None, view
             if not isinstance(changes, dict) or any(not isinstance(t,str) or not t.strip() for t in changes.values()):
                 raise ValueError('无效排版')
             stitch = set(layout_data.get('stitch_ms', []))
+            bridges = {ms for edit in layout_data.get("sentence_qc", {}).get("edits", [])
+                       if edit.get("status") == "applied" for ms in edit.get("bridges", [])}
+            from video_translate.agent.role_conflict import retime
+            reviewed = [replace(c, text=changes.get(str(c.index), c.text)) for c in cues]
             display = []
-            for c in cues:
-                text = changes.get(str(c.index), c.text)
+            timed = retime(reviewed, layout_data.get("sentence_qc", {}).get("timing"))
+            for c in timed:
+                text = c.text
                 if (display and round(c.start * 1000) in stitch
-                        and display[-1].end == c.start and display[-1].text == text):
+                        and display[-1].text == text
+                        and (display[-1].end == c.start or (
+                            round(c.start * 1000) in bridges
+                            and 0 < round((c.start - display[-1].end) * 1000) <= 300))):
                     display[-1] = replace(display[-1], end=c.end)
                 else:
                     display.append(replace(c, text=text))

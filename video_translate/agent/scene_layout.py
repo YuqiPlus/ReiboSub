@@ -321,12 +321,49 @@ def _votes(g):
     return rows, notes, joins, speakers
 
 
-def _pack(g):
+def crossing(turns, a, b, *, speakers=(), count=2):
+    """Count concurrent voices, not consecutive speaker labels in a cue."""
+    intervals = [(max(a, l), min(b, h), who) for l, h, who, *_ in turns
+                 if who and h > a and l < b and (not speakers or who in speakers)]
+    return any(len({who for l, h, who in intervals if l <= t and h >= t + 150}) >= count
+               for t, _, _ in intervals)
+
+
+def confirmed_panels(group, scenes, turns):
+    """The older panel detector knows box positions, not who is on camera."""
+    panels = group["panels"]
+    people = {p.get("speaker") for p in panels}
+    if None in people or len(people) != len(panels) or len(people) < 2:
+        return False
+    a, b = max(p["a"] for p in panels), min(p["b"] for p in panels)
+    for scene in scenes:
+        vote = scene.get("vote") or {}
+        if vote.get("shared_view") is not True:
+            continue
+        sides = {z.get("id"): z.get("side") for z in vote.get("lines", [])
+                 if isinstance(z, dict) and z.get("role") == "say"
+                 and z.get("side") in ("L", "C", "R")
+                 and 85 <= (playback._number(z.get("confidence")) or 0) <= 100}
+        matches = [{sides[k] for k, _, _, zh in scene["rows"]
+                    if k in sides and comparable_text(zh) == comparable_text(p["text"])}
+                   for p in panels]
+        if any(len(m) != 1 for m in matches):
+            continue
+        positions = [next(iter(m)) for m in matches]
+        if positions != [s for s in ("L", "C", "R") if s in positions]:
+            continue
+        if crossing(turns, max(a, scene["states"][0][0]), min(b, scene["states"][-1][1]),
+                    speakers=people, count=len(people)):
+            return True
+    return False
+
+
+def _pack(g, turns=()):
     rows, notes, joins, speakers = _votes(g)
     if not rows:
         return {}, []
     staged = []
-    for a, b, order, turns in g["states"]:
+    for a, b, order, _ in g["states"]:
         active = list(order)
         text = {k: rows[k][-1] for k in active}
         for ids in joins:
@@ -370,6 +407,12 @@ def _pack(g):
             while stop in states:
                 stop += 1
             segment = [states[i] for i in range(n, stop)]
+            if not any(
+                len(staged[i][1]) >= 2 and
+                crossing(turns, *g["states"][i][:2], count=len(staged[i][1]))
+                for i in range(n, stop)
+            ):
+                continue
             packed = col.compose(segment)
             if packed:
                 columns.update(enumerate(packed, n))
@@ -425,12 +468,16 @@ def arrange(
     baseline, classic = col.layout(
         target, original, trace, speech, locked=set(locked) | spoken, review=review
     )
+    turns = speech.get("turns", [])
+    for group in classic:
+        if group["ids"] and not confirmed_panels(group, scenes, turns):
+            group.update(status="unconfirmed_crossing", ids=[])
     occupied = {n for group in classic for n in group["ids"]} | set(locked)
-    output = list(baseline)
+    output = [b if t.index in occupied else t for t, b in zip(target, baseline)]
     for group in scenes:
         if any(target[i].index in occupied for i in group["indices"]):
             continue
-        proposed, sides = _pack(group)
+        proposed, sides = _pack(group, turns)
         changed = []
         for i, lines in proposed.items():
             cue = target[i]
@@ -550,6 +597,7 @@ def prepare(source, target_path, root, locked, *, delivery_path=None, omitted=()
     from video_translate.subtitle.srt import read_srt
 
     from . import playback_guard as guard
+    from . import role_conflict, sentence_qc
 
     root = Path(root)
     target_path = Path(target_path)
@@ -564,8 +612,10 @@ def prepare(source, target_path, root, locked, *, delivery_path=None, omitted=()
     role_ledger.reconcile(trace, witnesses, root)
     roles = role_ledger.resolve(trace, witnesses)
     scenes = collect(target, original, trace, speech, locked, roles=roles)
+    needs_qc = trace.get("dialogue_audit", {}).get("engine") == "asr310"
     if (
         not scenes
+        and not needs_qc
         and not roles
         and not caption_layout.has_stack(target)
         and not any(
@@ -589,7 +639,7 @@ def prepare(source, target_path, root, locked, *, delivery_path=None, omitted=()
     )
     timeline = col.paired_states(col.display_rows(trace))
     cases = guard.collect(output, timeline, speech, locked, scenes, original=original)
-    if not cases and not scenes and not roles and not caption_layout.has_stack(output):
+    if not needs_qc and not cases and not scenes and not roles and not caption_layout.has_stack(output):
         return {}
     guard.review(cases, source["media"], root)
     guard.arbitrate(cases, output, timeline, root)
@@ -599,7 +649,15 @@ def prepare(source, target_path, root, locked, *, delivery_path=None, omitted=()
     output, inherited = enforce_spoken(
         target, output, original, timeline, roles, locked
     )
+    from .dialogue_flow import reconcile
+
+    output, flow = reconcile(output, trace, scenes, locked, roles=roles)
     output, note_groups = caption_layout.layout(output, trace, timeline, locked, root)
+    prior = output
+    output, qc = sentence_qc.review(prior, trace, speech, scenes, locked, root, media=source["media"])
+    timed = role_conflict.retime(output, qc.get("timing"))
+    joins = guard.stitch_points(timed, timeline, cases, locked)
+    joins.extend(sentence_qc.stitch_points(prior, timed, locked, qc["edits"]))
     updates = _delivery_changes(target, output, read_srt(delivery_path), omitted)
     path = root / "scene-layout.json"
     write_json_atomic(
@@ -612,8 +670,10 @@ def prepare(source, target_path, root, locked, *, delivery_path=None, omitted=()
             spoken_tracks=roles,
             role_rechecks=witnesses,
             role_repairs=inherited,
+            dialogue_flow=flow,
+            sentence_qc=qc,
             final_lines=cases,
-            stitch_ms=guard.stitch_points(output, timeline, cases, locked),
+            stitch_ms=sorted(set(joins)),
         ),
     )
     return {
@@ -623,10 +683,16 @@ def prepare(source, target_path, root, locked, *, delivery_path=None, omitted=()
         "checked": len(observed),
         "changed": len(updates),
         "lines_checked": len(cases),
+        "sentence_windows": qc["windows"],
+        "sentence_repairs": sum(p["status"] == "applied" for p in qc["edits"]),
+        "role_conflicts_resolved": sum(p["status"] == "applied" for p in qc.get("role_conflicts", [])),
         "caption_groups_merged": sum(g["status"] == "merged" for g in note_groups),
         "echoes_removed": sum(p["status"] == "remove_echo" for p in cases),
         "warning": ""
         if len(observed) == len(scenes)
+        and not qc["missing"] and not qc.get("unverified")
+        and all(p.get("visual") and (p["visual"].get("role") != "spoken" or p.get("vote"))
+                for p in qc.get("role_conflicts", []))
         and not any(p["status"] == "missing_evidence" for p in cases)
         else "部分场景未取得完整复核证据，已保留对应原排版。",
     }

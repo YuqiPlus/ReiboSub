@@ -36,7 +36,7 @@ def group():
 
 
 def test_partial_scene_keeps_note_and_positions_even_if_first_turn_is_unknown():
-    lines, sides = sl._pack(group())
+    lines, sides = sl._pack(group(), [(1000, 2000, "left"), (1600, 2500, "right")])
     assert lines[0] == ["[第一轮]", "从这里开始"]
     a, b = lines[1]
     assert (
@@ -71,10 +71,29 @@ def test_both_notes_and_three_speakers_in_one_row():
     g["vote"]["lines"][0]["side"] = "C"
     g["director"]["speakers"].append([1, "C"])
     g["states"][1][2].append(1)
-    lines, sides = sl._pack(g)
+    lines, sides = sl._pack(g, [(1000, 2000, name) for name in ("a", "b", "c")])
     assert sides == ["L", "C", "R"]
     row = lines[1][1]
     assert row.index("可以") < row.index("从这里开始") < row.index("来吧")
+
+
+def test_columns_require_concurrent_people_and_shared_camera_evidence():
+    for turns in ([], [(1000, 2000, "a"), (2000, 2500, "b")],
+                  [(1000, 2400, "a"), (1600, 2500, "a")],
+                  [(1000, 2020, "a"), (2000, 2500, "b")]):
+        assert not sl._pack(group(), turns)[1]
+    g = group()
+    g["vote"]["shared_view"] = False
+    assert not sl._pack(g, [(1000, 2400, "a"), (1600, 2500, "b")])[1]
+
+
+def test_classic_panel_positions_alone_do_not_authorize_columns():
+    panels = dict(panels=[dict(a=1000, b=2200, text="可以", speaker="a"),
+                          dict(a=1500, b=2500, text="- 来吧", speaker="b")])
+    turns = [(1000, 2000, "a"), (1600, 2500, "b")]
+    assert not sl.confirmed_panels(panels, [], turns)
+    assert sl.confirmed_panels(panels, [group()], turns)
+    assert not sl.confirmed_panels(panels, [group()], [(0, 2000, "a"), (2000, 2500, "b")])
 
 
 def test_join_notes_does_not_glue_unrelated_text_or_repeat_overlap():
