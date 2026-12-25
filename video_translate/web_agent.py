@@ -5402,10 +5402,11 @@ def _prepare_agent_subtitle_delivery(session: AgentSession, values: dict[str, An
             layout = context.get('scene_layout') or {}
             if layout.get('path'):
                 _ensure_under_root(Path(layout['path']).resolve())
-            published = export_playback(source, base, version=session.id, layout=layout)
+            published = export_playback(source, base, version=session.id, layout=layout,
+                                        viewing=language in ('zh', 'zh-hant'))
             result.update(published)
             if layout.get('warning'):
-                result['playback_warning'] = layout['warning']
+                result['playback_warning'] = layout['warning'] + published.get('playback_warning', '')
         except Exception as exc:
             result['playback_warning'] = '稳定排版失败，普通字幕已保留。'
             _agent_log(session.id, f'playback_export_failed: {type(exc).__name__}')

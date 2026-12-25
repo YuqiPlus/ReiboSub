@@ -124,6 +124,33 @@ def test_multiline_with_no_displaced_lines_only_exports_one_reordered_srt(delive
     assert not session.result['playback_ass'] and not session.result['playback_srt']
 
 
+def test_chinese_delivery_uses_viewing_layout_without_changing_master_or_bcc(delivery):
+    web, session, source, _, _ = delivery
+    raw = ('1\n00:00:00,000 --> 00:00:01,000\n[出场]\n[惊喜]\n甲\n乙\n丙\n\n'
+           '2\n00:00:01,000 --> 00:00:02,000\n甲\n')
+    source.write_text(raw)
+    web._agent_done(session.id, {'translated_srt': str(source)})
+    result = session.result
+    assert not result['playback_warning']
+    assert source.read_text() == raw
+    assert json.loads(Path(result['bcc_sidecar']).read_text())['body'][0]['content'] == '[出场]\n[惊喜]\n甲\n乙\n丙'
+    standard = Path(result['translated_sidecar']).read_text(encoding='utf-8-sig')
+    assert '[出场 / 惊喜]' in standard
+    assert max(len(c.splitlines()) - 2 for c in standard.strip().split('\n\n')) <= 3
+    fixed = Path(result['playback_ass']).read_text(encoding='utf-8-sig')
+    assert ',72,' in fixed and fixed.count('甲') == 1
+    assert all(t in fixed for t in ['[出场 / 惊喜]', '乙', '丙'])
+
+
+def test_viewing_overflow_preserves_all_text_and_warns(delivery):
+    web, session, source, _, _ = delivery
+    lines = [t * 22 for t in '甲乙丙丁']
+    source.write_text('1\n00:00:00,000 --> 00:00:01,000\n' + '\n'.join(lines) + '\n')
+    web._agent_done(session.id, {'translated_srt': str(source)})
+    assert '三行' in session.result['playback_warning']
+    assert Path(session.result['translated_sidecar']).read_text().splitlines()[2:] == lines
+
+
 def test_removed_playback_files_are_not_offered_or_erased_from_history(delivery):
     web, session, _, project, _ = delivery
     stored = dict(playback_ass=str(project/'missing.ass'), playback_srt=str(project/'missing.srt'))

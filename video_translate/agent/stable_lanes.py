@@ -65,6 +65,27 @@ def _positions(sizes, capacity):
         yield tuple(lanes)
 
 
+def display_order(cues):
+    """Keep continuing lines in place, even when adjacent source cues swap them."""
+    previous = {}
+    last_end = 0
+    for cue in cues:
+        if round(cue.start * 1000) - last_end > 1:
+            previous = {}
+        last_end = round(cue.end * 1000)
+        counts = Counter()
+        current = []
+        for line in sorted(cue.text.splitlines(), key=lambda s: not is_caption(s)):
+            if line.strip():
+                current.append((line, counts[line]))
+                counts[line] += 1
+        present = set(current)
+        carried = iter(key for key in previous if key in present)
+        order = [next(carried) if key in previous else key for key in current]
+        previous = dict.fromkeys(order)
+        yield order
+
+
 def plan(cues, *, wrap_at=None, capacity=None):
     """Find a compact sequence of layouts, not an unbounded stack of historical lines."""
     if capacity is None:
@@ -79,25 +100,20 @@ def plan(cues, *, wrap_at=None, capacity=None):
     steps = []
     costs = {(): (0, 0)}
     previous, last_end = {}, 0
-    for cue in cues:
+    for cue, order in zip(cues, display_order(cues)):
         start, end = round(cue.start * 1000), round(cue.end * 1000)
         if not last_end <= start < end:
             raise ValueError("需要顺序排列、不重叠的字幕")
         if start - last_end > 1:
             previous = {}
-        lines = [s for s in cue.text.splitlines() if s.strip()]
-        if not lines or any(FILLER in line for line in lines):
+        if not order or FILLER in cue.text:
             raise ValueError("请使用非空且未添加占位符的原始 SRT")
-        current, counts = {}, Counter()
-        for line in sorted(lines, key=lambda s: not is_caption(s)):
-            key = (line, counts[line])
+        current = {}
+        for key in order:
+            line = key[0]
             # Column widths were already budgeted across the whole scene.
             columns = line.startswith("\u2060") and line.endswith("\u2060")
             current[key] = wrap(line, wrap_at) if wrap_at and not columns else [line]
-            counts[line] += 1
-        # Keep the relative order of continuing lines if the input flips them.
-        carried = iter(key for key in previous if key in current)
-        order = [next(carried) if key in previous else key for key in current]
         sizes = [len(current[key]) for key in order]
         height = sum(sizes)
         if height > capacity:

@@ -32,7 +32,7 @@ def copy_delivery_file(source: Path, destination: Path, *, version: str) -> Path
     raise FileExistsError('字幕副本目标已有不同内容，未覆盖旧文件。')
 
 
-def export_playback(source: Path, base: Path, *, version: str, layout=None) -> dict[str, str]:
+def export_playback(source: Path, base: Path, *, version: str, layout=None, viewing=False) -> dict[str, str]:
     """Publish one standard SRT. Only add ASS if continuing lines need reserved space."""
     from video_translate.agent.stable_lanes import FILLER, stable_ass, stable_srt, verify_rendered
     from video_translate.subtitle.srt import read_srt
@@ -61,17 +61,36 @@ def export_playback(source: Path, base: Path, *, version: str, layout=None) -> d
             cues = display
         except (OSError,ValueError,KeyError,TypeError):
             result['playback_warning'] = '场景排版记录缺失或与当前字幕不匹配，已使用稳定排版。'
-    rendered = stable_srt(cues)
+    viewing_ass = None
+    if viewing:
+        from video_translate.agent import viewing_layout
+        try:
+            rendered, viewing_ass = viewing_layout.render(cues)
+        except (ValueError, OSError, RuntimeError) as exc:
+            # Never solve an infeasible layout by cutting words or shortening speech.
+            rendered = stable_srt(cues)
+            warning = '观影排版无法安全完成，已保留原稳定排版。'
+            if isinstance(exc, viewing_layout.LayoutOverflow):
+                warning = f'{exc}，已保留原稳定排版。'
+            result['playback_warning'] = result.get('playback_warning', '') + warning
+    else:
+        rendered = stable_srt(cues)
     # The planner rejects existing fillers. A new one means a row would
     # otherwise move when a different subtitle appears or disappears below it.
-    fixed = FILLER in rendered
+    fixed = FILLER in rendered or (viewing_ass is not None and viewing_layout.MARK in rendered)
+
+    def verify(path, expected):
+        if viewing_ass is None:
+            verify_rendered(cues, path)
+        elif path.read_text(encoding='utf-8-sig') != expected:
+            raise ValueError('观影排版文件与已校验的时间轴或内容不符')
     in_project = base.resolve() != source.resolve()
     with tempfile.TemporaryDirectory(prefix='.playback-', dir=base.parent) as folder:
         standard = source
         if rendered != source.read_text(encoding="utf-8-sig"):
             standard = Path(folder) / 'standard.srt'
             standard.write_text(rendered, encoding='utf-8-sig')
-        verify_rendered(cues, standard)
+        verify(standard, rendered)
         if in_project:
             result['translated_sidecar'] = str(copy_delivery_file(standard, base, version=version))
         elif standard != source:
@@ -82,8 +101,9 @@ def export_playback(source: Path, base: Path, *, version: str, layout=None) -> d
             return result
         try:
             temporary = Path(folder) / 'fixed.ass'
-            temporary.write_text(stable_ass(cues), encoding='utf-8-sig')
-            verify_rendered(cues, temporary)
+            ass = viewing_ass if viewing_ass is not None else stable_ass(cues)
+            temporary.write_text(ass, encoding='utf-8-sig')
+            verify(temporary, ass)
             destination = base.with_suffix('.固定轨道.ass')
             result['playback_ass'] = str(copy_delivery_file(temporary, destination, version=version))
         except (ValueError, OSError):
