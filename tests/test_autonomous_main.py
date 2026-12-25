@@ -2031,3 +2031,63 @@ def test_link_korean_anchor_preserves_dialogue_and_time(tmp_path):
     result=read_srt(korean_reference(anchor,tmp_path))
     assert [(c.start,c.end,c.text) for c in result]==[(0,2,'오늘 뭐 해요?'),(2,4,'근데 왜?')]
     assert read_srt(anchor)[0].text=='오늘뭐해요?'
+
+
+def test_explicit_scene_layout_stage_caches_plan_and_recovers_on_retry(runtime, monkeypatch):
+    import hashlib
+    from scripts import asr_review_agent
+    from video_translate.agent import scene_layout
+
+    r, session, app, _ = runtime
+    video = app._agent_ensure_project_video(session, {}, phase="test")["input_video"]
+    src = r.root / "play.ko.srt"
+    dst = r.root / "zh.srt"
+    trace = r.root / "trace.json"
+    trace.write_text('{"rows":[],"spans":[]}', encoding="utf-8")
+    glossary = r.root / "approved.yaml"
+    glossary.write_text("characters: []\n", encoding="utf-8")
+    write_srt([SubtitleCue(1, 0, 1, "안녕하세요")], src)
+    write_srt([SubtitleCue(1, 0, 1, "大家好")], dst)
+    source = r.add_source(src, "ocr", pipeline="hybrid23", trace=str(trace), speech_timing=str(trace))
+    r.state.update(
+        controller_version=2,
+        selected=source["source_id"],
+        probe={"duration": 10, "title": "demo"},
+        media=video,
+        translated=str(dst),
+        glossary_review={
+            "human_approved": True,
+            "snapshot_path": str(glossary),
+            "source_text_sha256": agent.source_text_digest({**r.state, "selected": source["source_id"]}),
+            "sha256": hashlib.sha256(glossary.read_bytes()).hexdigest(),
+        },
+    )
+    r.execute("inspect", {})
+    monkeypatch.setattr(
+        asr_review_agent,
+        "llm_json",
+        lambda root, name, task, prompt, data: (
+            {"checks": [{"id": item["id"], "verdict": "pass"} for item in data["subtitles"]]}
+            if "subtitles" in data
+            else goal_call("finish")
+        ),
+    )
+    r.execute("verify", {})
+    names = {t.name for t in agent.ready(r.state)}
+    assert "scene_layout" in names and "finish" not in names
+    r.save()
+    layout_attempts = []
+
+    def fake_prepare(*args, **kwargs):
+        layout_attempts.append(len(layout_attempts) + 1)
+        if len(layout_attempts) == 1:
+            raise RuntimeError("transient vlm timeout")
+        return {"changed": 1, "checked": 1, "warning": ""}
+
+    monkeypatch.setattr(scene_layout, "prepare", fake_prepare)
+    agent.run(session, app)
+    saved = read_json(r.path)
+    assert session.status == "done"
+    assert layout_attempts == [1, 2]
+    assert [e["tool"] for e in saved["events"] if e.get("status") == "done"][-2:] == ["scene_layout", "finish"]
+    assert session.result["scene_layout"]["changed"] == 1

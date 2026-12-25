@@ -125,10 +125,11 @@ TOOLS=(
  Tool('verify','检查中外文是否对应、时间是否一致及有无意义错误',{},3),
  Tool('review_translation','结合前后文复核已有译文疑点，只另存有证据的局部修改，不重翻整片',{'cue_ids':'1到8个已有译文疑点的整数id'},2),
  Tool('ask_user','工具证据不足时只问一个具体问题',{'message':'中文问题','question_type':'source或translation；译文疑点必须为translation','source_id':'可选的已有原文源id；不能猜造','cue_id':'可选整数字幕id，例如29，不能写成字符串','candidates':'source仅限原文证据；translation为未确认的中文建议'},4),
+ Tool('scene_layout','为已通过验收的 Hybrid 中文字幕编排多人分栏与场景花字位置，不改译文底本',{},2),
  Tool('finish','交付经过原文和译文检查的SRT',{},1),
 )
 SPEC={t.name:t for t in TOOLS}
-REUSED_SOURCE_TOOLS={'inspect','glossary','translate','verify','review_translation','ask_user','finish'}
+REUSED_SOURCE_TOOLS={'inspect','glossary','translate','verify','review_translation','ask_user','scene_layout','finish'}
 
 
 def within_budget(state,name):
@@ -408,6 +409,35 @@ def approved_progress_call(state, names):
         return {'tool':'translate','args':{},'reason':'原文检查通过，使用已审核的术语快照开始翻译。'}
 
 
+def needs_scene_layout(state):
+    if not state.get('selected') or not state.get('translated') or not state.get('media'):
+        return False
+    selected=state.get('sources',{}).get(state['selected'],{})
+    return bool(
+        selected.get('pipeline')=='hybrid23'
+        and selected.get('trace')
+        and selected.get('speech_timing')
+        and target_language_code(state.get('target_language')) in ('zh','zh-hant')
+    )
+
+
+def has_current_scene_layout(state):
+    review=state.get('verification',{})
+    fp=review.get('input_fingerprint')
+    saved=state.get('scene_layout')
+    if not (fp and isinstance(saved,dict) and saved.get('input_fingerprint')==fp
+            and saved.get('context_fingerprint')==review.get('review_context_fingerprint')
+            and isinstance(saved.get('plan'),dict)):
+        return False
+    plan=saved['plan']
+    if not plan.get('path'):
+        return True
+    try:
+        return hashlib.sha256(Path(plan['path']).read_bytes()).hexdigest()==plan.get('plan_sha256')
+    except (OSError,TypeError,ValueError):
+        return False
+
+
 def ready(state):
     from video_translate.agent.vision import failed_input
     have=bool(state.get('probe'));media=bool(state.get('media'));source=bool(state.get('selected'))
@@ -435,7 +465,8 @@ def ready(state):
         'verify':terms_ready and bool(state.get('translated')) and bool(state.get('inspection')) and not current_verification(state),
         'review_translation':terms_ready and source and bool(state.get('translated')) and bool(local_review_ids(state)),
         'ask_user':len(state.get('events',[]))>=2 and not fatal_internal_error(state) and (not state.get('translated') or bool(question_cue_ids(state))),
-        'finish':terms_ready and current_verification(state) and bool(state.get('verification',{}).get('acceptable'))}
+        'scene_layout':terms_ready and video_complete and needs_scene_layout(state) and current_verification(state) and bool(state.get('verification',{}).get('acceptable')) and not has_current_scene_layout(state),
+        'finish':terms_ready and current_verification(state) and bool(state.get('verification',{}).get('acceptable')) and (not needs_scene_layout(state) or has_current_scene_layout(state) or not within_budget(state,'scene_layout'))}
     supplement=screen_supplement.enabled(state)
     allowed['screen_supplement']=bool(supplement and screen_supplement.voice_id(state)
         and not state.get('screen_supplement') and not state.get('translated'))
@@ -490,13 +521,13 @@ def ready(state):
     if state.get('verification_required'):
         allowed={name:value and name in {'inspect','glossary','verify'} for name,value in allowed.items()}
     if state.get('execution_policy',{}).get('verification_only'):
-        allowed={name:value and name in {'inspect','verify','finish','ask_user'} for name,value in allowed.items()}
+        allowed={name:value and name in {'inspect','verify','scene_layout','finish','ask_user'} for name,value in allowed.items()}
     if state.get('execution_policy',{}).get('targeted_translation_review'):
-        names={'finish','ask_user','verify'} if state.get('local_translation_review') else {'review_translation'}
+        names={'scene_layout','finish','ask_user','verify'} if state.get('local_translation_review') else {'review_translation'}
         if state.get('verification_required'):names.add('verify')
         allowed={name:value and name in names for name,value in allowed.items()}
     if state.get('execution_policy',{}).get('continue_existing_translation'):
-        allowed={name:value and name in {'inspect','verify','review_translation','ask_user','finish','read_subtitles','sample_frames','analyze_frames','transcribe_clip','review_screen_cues'} for name,value in allowed.items()}
+        allowed={name:value and name in {'inspect','verify','review_translation','ask_user','scene_layout','finish','read_subtitles','sample_frames','analyze_frames','transcribe_clip','review_screen_cues'} for name,value in allowed.items()}
     if state.get('execution_policy',{}).get('reuse_existing_source'):
         allowed={name:value and name in REUSED_SOURCE_TOOLS for name,value in allowed.items()}
     if state.get('execution_policy',{}).get('reuse_scene_evidence'):
@@ -510,7 +541,7 @@ def ready(state):
         allowed={name:value and name in names for name,value in allowed.items()}
         allowed['asr']=allowed['asr'] and not any(src.get('kind')=='asr' for src in state.get('sources',{}).values())
     if state.get('execution_policy',{}).get('stop_at_glossary'):
-        for name in ('translate','finish','deliver_target','ask_user','transcribe_clip','review_audio','patch'):
+        for name in ('translate','scene_layout','finish','deliver_target','ask_user','transcribe_clip','review_audio','patch'):
             allowed[name]=False
     # A human reply is a pending obligation, not another optional planner hint.
     if state.get('pending_reply_review'):
@@ -761,7 +792,7 @@ class Runtime:
                 match=next((c for c in coverage if c['id']==row['id']),None)
                 if match:row.update(action='keep',suppressed_in_delivery=True,covered_by=match['covered_by'])
             if s.get('pending_question',{}).get('cue_id') in ids:s.pop('pending_question',None)
-            s.pop('review_hold',None);s.pop('verification',None);s['verification_required']=True
+            s.pop('review_hold',None);s.pop('scene_layout',None);s.pop('verification',None);s['verification_required']=True
             s['counts']['verify']=min(s['counts'].get('verify',0),SPEC['verify'].limit-1)
             s['events'].append({'tool':'format_recovery','status':'done','reason':'已有提案和独立复核均确认重复词尾无须另译；只在交付副本合并空块，继续语义验收，不再询问用户格式问题。',
                 'result':{'approved_suppressions':coverage,'originals_unchanged':True}})
@@ -865,6 +896,9 @@ class Runtime:
             s.setdefault('recovery_allowances',{})['glossary']=s['counts']['glossary']-SPEC['glossary'].limit+1
             s['events'].append({'tool':'glossary_generation_resumed','status':'done',
                 'reason':'保留已校验原文，仅继续生成未完成的术语审核表，不重新识别或翻译。'})
+        if (s.get('scene_layout',{}).get('degraded') and current_verification(s)):
+            s.pop('scene_layout',None)
+            s.setdefault('recovery_allowances',{})['scene_layout']=max(1,s.get('recovery_allowances',{}).get('scene_layout',0)+1)
         if (s.get('translated') and not s.get('local_review_recovery_version')
                 and any(e.get('tool')=='review_translation' and e.get('status')=='rejected_or_failed'
                         and e.get('error_kind') in {'RuntimeError','FileExistsError'} for e in s['events'])):
@@ -1170,13 +1204,13 @@ class Runtime:
         s=self.state;app=self.app;session=self.session
         reason=screen_source_policy.block_reason(s,name,args)
         if reason:raise EvidenceRequired(reason)
-        if s.get('execution_policy',{}).get('stop_at_glossary') and name in {'translate','finish','deliver_target','ask_user','transcribe_clip','review_audio','patch'}:
+        if s.get('execution_policy',{}).get('stop_at_glossary') and name in {'translate','scene_layout','finish','deliver_target','ask_user','transcribe_clip','review_audio','patch'}:
             raise ValueError('本次只恢复原文并准备术语审核，不运行翻译、不绕过人工审核')
-        if s.get('execution_policy',{}).get('continue_existing_translation') and name not in {'inspect','verify','review_translation','ask_user','finish','read_subtitles','sample_frames','analyze_frames','transcribe_clip','review_screen_cues'}:
+        if s.get('execution_policy',{}).get('continue_existing_translation') and name not in {'inspect','verify','review_translation','ask_user','scene_layout','finish','read_subtitles','sample_frames','analyze_frames','transcribe_clip','review_screen_cues'}:
             raise ValueError('续测仅允许验收和局部复核已有译稿，禁止整片重翻、重提取或改原文')
-        if s.get('execution_policy',{}).get('verification_only') and name not in {'inspect','verify','finish','ask_user'}:
+        if s.get('execution_policy',{}).get('verification_only') and name not in {'inspect','verify','scene_layout','finish','ask_user'}:
             raise ValueError('本轮只允许验收已有字幕，禁止重翻、重识别和改稿')
-        if s.get('execution_policy',{}).get('targeted_translation_review') and name not in {'review_translation','finish','ask_user'} and not (name=='verify' and s.get('verification_required')):
+        if s.get('execution_policy',{}).get('targeted_translation_review') and name not in {'review_translation','scene_layout','finish','ask_user'} and not (name=='verify' and s.get('verification_required')):
             raise ValueError('本轮只授权局部译文复核，不允许整片翻译、重识别或修改原文')
         if s.get('execution_policy',{}).get('reuse_existing_source') and name not in REUSED_SOURCE_TOOLS:
             raise ValueError('本轮复用既有原字幕，不允许重提取、重识别、改写原文或重下载')
@@ -1278,7 +1312,7 @@ class Runtime:
             if not decision or decision['stage']!='question':raise ValueError('当前没有待确认的现成目标语言字幕疑点')
             s['pending_target']=True
             return {'waiting_for_target_choice':True,'issues':s['target_caption_checks'][str(decision['index'])]['issues']}
-        if name in {'translate','finish','review_translation'} and not artifact_review_only(s) and not glossary_approved(s):
+        if name in {'translate','scene_layout','finish','review_translation'} and not artifact_review_only(s) and not glossary_approved(s):
             raise EvidenceRequired('必须先等待用户审核Glossary并保存；人名候选不能自动当作已确认译法。')
         if name=='glossary':
             from video_translate.hybrid23.quality_gate import ensure_ready
@@ -1343,7 +1377,7 @@ class Runtime:
                 else:
                     s['verification'].update(structure=report,acceptable=False,checked_semantic_cues=0,
                         issues=report['issues']+[i for i in issues if i.get('kind')!='empty_translation'])
-            s.pop('review_hold',None)
+            s.pop('review_hold',None);s.pop('scene_layout',None)
             self.save()
             app._agent_update_result(session.id,{'source_srt':self.selected()['path'],'translated_srt':s['translated'],
                 'local_translation_review':result,'local_translation_review_current':True,
@@ -1648,11 +1682,14 @@ class Runtime:
             s['translated']=translated
             s.pop('verification',None)
             s.pop('local_translation_review',None)
+            s.pop('scene_layout',None)
             app._agent_update_result(session.id,{'source_srt':self.selected()['path'],'translated_srt':s['translated'],
                 'local_translation_review':None,'local_translation_review_current':False,'autonomous_verification':None})
             return {'translated':True}
         if name=='verify':return self.verify()
         if name=='align':return self.align()
+        if name=='scene_layout':
+            return self.run_scene_layout(allow_degrade=not within_budget(s,'scene_layout'))
         if name=='ask_user':
             self.ask(args);return {'waiting':True}
         if name=='finish':
@@ -1663,21 +1700,11 @@ class Runtime:
             delivery_source,delivery_target,delivery_meta=self.delivery_inputs()
             result={'source_srt':delivery_source,'translated_srt':delivery_target,**delivery_meta,'delivery_preview':False,'autonomous_audit':str(self.path),
                 'quality_warning':'这是经过自动检查的字幕稿，不是人工逐字核准。','title':s['probe'].get('title',''),**self.video_context()}
-            selected=self.selected()
-            if (selected.get('pipeline')=='hybrid23' and s.get('media')
-                    and selected.get('trace') and selected.get('speech_timing')
-                    and target_language_code(s.get('target_language')) in ('zh','zh-hant')):
-                try:
-                    from video_translate.agent.scene_layout import prepare
-                    from video_translate.translate.glossary import load_glossary
-                    protected=set(selected.get('patched_ids',())) | set(selected.get('protected_ids',()))
-                    if glossary_approved(s):
-                        protected.update(load_glossary(Path(s['glossary_review']['snapshot_path'])).corrections)
-                    result['scene_layout']=prepare(dict(selected,media=s['media']),s['translated'],
-                         self.root/('layout-'+self.verification_fingerprint()[:16]),protected,
-                         delivery_path=delivery_target,omitted=delivery_meta.get('suppressed_cue_ids',()))
-                except (OSError, ImportError, RuntimeError, ValueError, TypeError, KeyError):
-                    result['scene_layout']={'warning':'场景排版不可用，使用稳定排版。'}
+            if needs_scene_layout(s):
+                if has_current_scene_layout(s):
+                    result['scene_layout']=s['scene_layout']['plan']
+                else:
+                    result['scene_layout']=self.run_scene_layout(allow_degrade=True,delivery_target=delivery_target,delivery_meta=delivery_meta)['plan']
                 if s['verification'].get('input_fingerprint')!=self.verification_fingerprint():
                     raise ValueError('场景排版期间字幕已变化，请重新验收。')
             if s.get('segmented_experiment'):
@@ -1973,6 +2000,44 @@ class Runtime:
         app._agent_update_result(self.session.id,{'local_voice_review':report})
         return {**report,'evidence':evidence}
 
+    def run_scene_layout(self,*,allow_degrade=False,delivery_target=None,delivery_meta=None):
+        self.require_delivery_video()
+        self.check_locked_inputs()
+        s=self.state
+        if not s.get('inspection') or s.get('verification',{}).get('schema_version')!=SCHEMA_VERSION or not s.get('verification',{}).get('acceptable'):
+            raise ValueError('译文尚未通过验收，不能提前编排观影轨道')
+        fp=self.verification_fingerprint()
+        if s['verification'].get('input_fingerprint')!=fp:
+            raise ValueError('字幕文件已变化，必须重新验收后再编排场景排版')
+        if has_current_scene_layout(s):
+            return s['scene_layout']
+        if delivery_target is None or delivery_meta is None:
+            _,delivery_target,delivery_meta=self.delivery_inputs()
+        selected=self.selected()
+        attempt_suffix=f'-{s["counts"].get("scene_layout",0)}' if s["counts"].get("scene_layout",0)>1 else ''
+        try:
+            from video_translate.agent.scene_layout import prepare
+            from video_translate.translate.glossary import load_glossary
+            protected=set(selected.get('patched_ids',())) | set(selected.get('protected_ids',()))
+            if glossary_approved(s):
+                protected.update(load_glossary(Path(s['glossary_review']['snapshot_path'])).corrections)
+            plan=prepare(dict(selected,media=s['media']),s['translated'],
+                self.root/f'layout-{fp[:16]}{attempt_suffix}',protected,
+                delivery_path=delivery_target,omitted=delivery_meta.get('suppressed_cue_ids',()))
+            record={'input_fingerprint':fp,'plan':plan,'degraded':False}
+        except (OSError, ImportError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+            if not allow_degrade:
+                raise RuntimeError(f'场景排版暂未完成（{type(exc).__name__}），保留已验收译文并自动重试一次。') from exc
+            plan={'warning':'场景排版不可用，使用稳定排版。'}
+            record={'input_fingerprint':fp,'plan':plan,'degraded':True}
+        if s['verification'].get('input_fingerprint')!=self.verification_fingerprint():
+            raise ValueError('场景排版期间字幕已变化，请重新验收。')
+        record['context_fingerprint']=s['verification'].get('review_context_fingerprint')
+        s['scene_layout']=record
+        self.save()
+        self.app._agent_update_result(self.session.id,{'scene_layout':plan})
+        return record
+
     def verification_fingerprint(self):
         target=target_language_code(self.state.get('target_language'))
         marker=b'' if target=='zh' else ('\0target='+target).encode()
@@ -2101,7 +2166,7 @@ class Runtime:
         previous=dict(self.selected());kind=previous.pop('kind');previous.pop('path',None)
         previous.setdefault('evidence_source_id',s['selected'])
         source=self.add_source(ko_out,kind,**previous);s['selected']=source['source_id'];s['translated']=str(zh_out)
-        s.pop('inspection',None);s.pop('verification',None)
+        s.pop('inspection',None);s.pop('verification',None);s.pop('scene_layout',None)
         s['alignment']={'total':len(rows),'accepted':sum(r['accepted'] for r in result['audit']),
                         'needs_review':sum(r['needs_review'] for r in result['audit']),'audit':str(folder/'whole/timing-alignment.json')}
         self.save()
@@ -2204,7 +2269,7 @@ def resume_after_glossary(session,app):
         state.setdefault('translation_history',[]).append({'path':state['translated'],'reason':'用户审核词表后正式翻译，旧草稿文件保留'})
         state.pop('translated',None)
         app._agent_update_result(session.id,{'translated_srt':''})
-    for key in ('verification','verification_required','alignment','review_hold'):state.pop(key,None)
+    for key in ('verification','verification_required','alignment','review_hold','scene_layout'):state.pop(key,None)
     state['events'].append({'tool':'human_glossary_review','status':'done','reason':'用户已在Glossary页面审核并保存，采用固定词表快照继续翻译。'})
     runtime.save();run(session,app)
 
@@ -2357,6 +2422,8 @@ def run(session,app,answer=None):
                 pending=reply_review.assert_pending(s)
                 call={'tool':'review_translation','args':{'cue_ids':[pending['cue_id']]},
                     'reason':f'已收到第{pending["cue_id"]}条线索，先结合上下文完成一次独立局部复核，不再重复提问。'}
+            elif 'scene_layout' in names:
+                call={'tool':'scene_layout','args':{},'reason':'译文已通过验收，按画面构图与说话人编排多人分栏和场景花字位置，不改动译文底本。'}
             elif 'finish' in names and s.get('local_translation_review') and current_verification(s):
                 call={'tool':'finish','args':{},'reason':'局部疑点已逐条处理，另存通过检查的字幕。'}
             elif ('review_translation' in names and current_verification(s)
@@ -2425,7 +2492,7 @@ def run(session,app,answer=None):
             name,args=validate_call(call,s)
             digest=hashlib.sha256(json.dumps({'tool':name,'args':args,'source':s.get('selected'),
                 'translated':s.get('translated'),'clues':s['user_clues'],'retry_epoch':s.get('retry_epoch'),'verification_schema':SCHEMA_VERSION if name=='verify' else None,
-                'artifact_fingerprint':runtime.verification_fingerprint() if name in {'verify','finish'} else None,
+                'artifact_fingerprint':runtime.verification_fingerprint() if name in {'verify','scene_layout','finish'} else None,
                 'evidence':s.get('evidence',{}) if name=='verify' else None,'confirmations':s.get('user_confirmations',{}) if name=='verify' else None,
                 'frame_batch':[f['path'] for f in s.get('frames',[])] if name in {'analyze_frames','ocr_trial'} else None,
                 **({'audio_evidence':[x.get('audio_sha256') or x.get('window') for x in s.get('audio_observations',[])]}

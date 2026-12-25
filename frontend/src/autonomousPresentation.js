@@ -60,7 +60,7 @@ const publicToolNames = {
   detect_language: '检测音源语言', ask_target: '确认现成字幕疑点', ask_user: '询问字幕疑点',
   probe: '检查链接', download: '下载视频', captions: '获取外挂字幕', inspect: '检查原文',
   glossary: '准备术语审核', translate: '翻译字幕', align: '校准时间轴', verify: '检查译文',
-  finish: '交付字幕', patch: '局部修正原文', asr: '音频识别', ocr: '画面文字识别', refine_screen_ocr: '核查画面文字候选', finalize_screen_ocr: '整理内嵌字幕',
+  scene_layout: '编排场景花字与多人分栏', finish: '交付字幕', patch: '局部修正原文', asr: '音频识别', ocr: '画面文字识别', refine_screen_ocr: '核查画面文字候选', finalize_screen_ocr: '整理内嵌字幕',
   screen_supplement: '核查独立画面配字', voice_timeline_recovered: '复用对白并校正时间接缝',
   scene_evidence_recovery: '复用已有画面和音频证据',
 }

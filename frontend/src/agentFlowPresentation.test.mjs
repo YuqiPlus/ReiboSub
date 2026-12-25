@@ -300,3 +300,9 @@ test('parallel translation reports completed batches rather than latest dispatch
   result.current_job_logs.push('translation_audit_progress: 2/3 reused=0 elapsed=3.0s')
   assert.equal(show().message, '核对术语和分行 · 已完成 2/3 批')
 })
+
+test('autonomous scene layout presents clear progress title and message', () => {
+  const op = agentOperationPresentation({ status: 'running', phase: 'autonomous_scene_layout', result: {} })
+  assert.equal(op.title, '正在编排场景与分栏排版')
+  assert.match(op.message, /不改动已验收译文/)
+})

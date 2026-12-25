@@ -95,6 +95,7 @@ const RUNNING_OPERATION_PRESENTATIONS = freezeEntries({
   autonomous_translate: { title: '正在翻译', message: '按已确认的术语表翻译字幕。' },
   autonomous_verify: { title: '正在验收译文', message: '核对译文和原文的对应关系。' },
   autonomous_review_translation: { title: '正在局部复核', message: '结合前后文核查有分歧的译文。' },
+  autonomous_scene_layout: { title: '正在编排场景与分栏排版', message: '结合画面位置与说话人校准同屏花字和分栏，不改动已验收译文。' },
   autonomous_finish: { title: '正在生成交付文件', message: '整理字幕并保存到素材库。' },
   autonomous_download: { title: '正在保存工程视频', message: '视频保存后继续处理；已有字幕会保留，不会因此重新翻译。', download: true },
   autonomous_asr: { title: '本地识别对白', message: '正在从原声提取对白和时间轴。' },
