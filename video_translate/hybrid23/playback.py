@@ -28,11 +28,17 @@ def load_srt(path):
 
 
 def baseline(seq, evidence, *, speech=None, activity=None):
+    from .screen_tail import restore_dropouts, restore_tails
+
     spans, edits = clean(evidence, seq)
     align(evidence, spans)
     edits.extend(dialogue_handoffs(evidence, spans))
     if speech and activity:
         edits.extend(calibrate(spans, evidence.tracks, speech, activity))
+    spans, restored = restore_tails(spans, evidence)
+    edits.extend(restored)
+    spans, bridged = restore_dropouts(spans, evidence)
+    edits.extend(bridged)
     return {"rows": pack(spans), "spans": spans, "edits": edits}
 
 
