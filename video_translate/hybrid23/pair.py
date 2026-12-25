@@ -243,8 +243,11 @@ def main(argv=None):
         from .reply_guard import audit as review_replies
         result = audit(result, context)
         if args.video:
+            from .semantic_review import audit as review_semantics
+
             result = review_replies(result, speech, args.video, context.ask)
             result = source_review(result, speech, args.video, root)
+            result = review_semantics(result, speech, args.video, root / "semantics")
     result["dialogue_audit"]["sha256"] = hashlib.sha256(args.asr.read_bytes()).hexdigest()
     save(args.out, result)
     print("ASR 3.10 · 整句核对", result["dialogue_audit"]["counts"])

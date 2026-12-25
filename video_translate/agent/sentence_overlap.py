@@ -149,7 +149,7 @@ def collect(timeline, original, target, speech, locked=(), *, composition=False)
     return result
 
 
-def inspect(items, root, *, prompt=PROMPT, prefix="sentence", numeric_strings=False):
+def inspect(items, root, *, prompt=PROMPT, prefix="sentence", numeric_strings=False, batch_size=8):
     from scripts.asr_review_agent import llm_json
 
     def ask(batch):
@@ -182,7 +182,7 @@ def inspect(items, root, *, prompt=PROMPT, prefix="sentence", numeric_strings=Fa
                 item["vote"] = found[0]
 
     with ThreadPoolExecutor(max_workers=3) as pool:
-        list(pool.map(ask, [items[i : i + 8] for i in range(0, len(items), 8)]))
+        list(pool.map(ask, [items[i : i + batch_size] for i in range(0, len(items), batch_size)]))
 
 
 def _coverage(item, voice):
