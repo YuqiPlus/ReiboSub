@@ -218,8 +218,10 @@ class VisualReview:
             from video_translate.agent.scene_layout import panel as scene_panel
             from video_translate.agent.role_conflict import panel as conflict_panel
             from .semantic_review import panel as motion_panel
+            from video_translate.agent.turn_layout import panel as turn_panel
             panel, prompt = {"scene_layout": scene_panel, "role_conflict": conflict_panel, "greeting": greeting_panel, "editorial": picture_panel, "single": single, "ticker": ticker, "sequence": montage,
                              "semantic_motion": motion_panel,
+                             "turns": turn_panel,
                              "flash": flash, "role": flash, "content": content_panel, "spoken": content_panel,
                              "continuity": continuity_panel, "caption_context": context_panel,
                              "verify_content": verify_panel, "verify_dialogue": verify_panel,

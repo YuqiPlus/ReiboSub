@@ -597,7 +597,7 @@ def prepare(source, target_path, root, locked, *, delivery_path=None, omitted=()
     from video_translate.subtitle.srt import read_srt
 
     from . import playback_guard as guard
-    from . import role_conflict, sentence_qc
+    from . import role_conflict, sentence_qc, turn_layout
 
     root = Path(root)
     target_path = Path(target_path)
@@ -659,6 +659,7 @@ def prepare(source, target_path, root, locked, *, delivery_path=None, omitted=()
     joins = guard.stitch_points(timed, timeline, cases, locked)
     joins.extend(sentence_qc.stitch_points(prior, timed, locked, qc["edits"]))
     updates = _delivery_changes(target, output, read_srt(delivery_path), omitted)
+    turns = turn_layout.prepare(timed, speech, locked, source["media"], root, trace)
     path = root / "scene-layout.json"
     write_json_atomic(
         path,
@@ -672,6 +673,7 @@ def prepare(source, target_path, root, locked, *, delivery_path=None, omitted=()
             role_repairs=inherited,
             dialogue_flow=flow,
             sentence_qc=qc,
+            turn_layout=turns,
             final_lines=cases,
             stitch_ms=sorted(set(joins)),
         ),
@@ -682,6 +684,7 @@ def prepare(source, target_path, root, locked, *, delivery_path=None, omitted=()
         "sha256": digest,
         "checked": len(observed),
         "changed": len(updates),
+        "alternating_turns": len(turns["edits"]),
         "lines_checked": len(cases),
         "sentence_windows": qc["windows"],
         "sentence_repairs": sum(p["status"] == "applied" for p in qc["edits"]),

@@ -56,6 +56,13 @@ def export_playback(source: Path, base: Path, *, version: str, layout=None, view
             reviewed = [replace(c, text=changes.get(str(c.index), c.text)) for c in cues]
             display = []
             timed = retime(reviewed, layout_data.get("sentence_qc", {}).get("timing"))
+            turn_edits = layout_data.get("turn_layout", {}).get("edits", [])
+            if turn_edits:
+                from video_translate.agent import turn_layout
+                try:
+                    timed = turn_layout.apply(timed, turn_edits)
+                except (ValueError, KeyError, TypeError):
+                    result['playback_warning'] = '轮流对白与底稿不一致，已保留此前的场景排版。'
             for c in timed:
                 text = c.text
                 if (display and round(c.start * 1000) in stitch
