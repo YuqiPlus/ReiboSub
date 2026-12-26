@@ -349,7 +349,7 @@ def shortlist(items, trace):
     return pending
 
 
-def audit(trace, speech, media, root, *, locked=()):
+def audit(trace, speech, media, root, *, locked=(), positioned=False):
     """Run only after fusion; evidence files and the ASR master remain unchanged."""
     from .playback import render
 
@@ -369,7 +369,14 @@ def audit(trace, speech, media, root, *, locked=()):
         screened=len(items), missing=[p["id"] for p in items
                                       if p.get("vote", {}).get("action") not in ("ok", "check")])
     try:
-        render(result)
+        if positioned:
+            # This is a source ledger, not a vertically stacked dialogue track.
+            # The positioned renderer checks collisions after assigning coordinates.
+            for row in result["rows"]:
+                if not (0 <= row["a"] < row["b"] and row["t"].strip()):
+                    raise ValueError("Invalid positioned source row")
+        else:
+            render(result)
     except ValueError:
         return dict(trace, source_semantics={"skipped": "invalid_playback"})
     print("原声语义复核完成", result["source_semantics"]["counts"], flush=True)

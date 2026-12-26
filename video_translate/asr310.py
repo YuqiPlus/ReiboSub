@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import wave
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -56,7 +57,7 @@ def prepare(work: Path, media: Path):
     return duration
 
 
-def infer(work: Path):
+def infer(work: Path, *, quota_retries=0):
     qwen = os.getenv("REIBOSUB_QWEN_PYTHON") or str(Path(sys.executable).parents[2] / "reibosub-asr3/bin/python")
     devices = os.environ.get("CUDA_VISIBLE_DEVICES", "0,1").split(",")
     def run(n, name, *args, second=False):
@@ -73,14 +74,22 @@ def infer(work: Path):
                    OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="3")
         print(f"ASR 3.10 · {n}/{name}", *args, flush=True)
         # Keep transcripts, model traces and provider responses out of public job logs.
-        with tempfile.TemporaryFile() as trace:
-            result = subprocess.run([exe, "-Bu", name + ".py", *args], cwd=cwd, env=env,
-                                    stdout=trace, stderr=subprocess.STDOUT)
-            if result.returncode:
+        for attempt in range(quota_retries + 1):
+            with tempfile.TemporaryFile() as trace:
+                result = subprocess.run([exe, "-Bu", name + ".py", *args], cwd=cwd, env=env,
+                                        stdout=trace, stderr=subprocess.STDOUT)
+                if not result.returncode:
+                    return
                 trace.seek(max(0, trace.tell() - 4096))
                 tail = trace.read().lower()
+                limited = b"quota" in tail or b"429" in tail and (b"http" in tail or b"rate" in tail)
+                if limited and attempt < quota_retries:
+                    delay = 30 * (attempt + 1)
+                    print(f"ASR 3.10 · 模型限流，{delay} 秒后重试 {n}/{name}", flush=True)
+                    time.sleep(delay)
+                    continue
                 reason = ("GPU 显存不足" if b"out of memory" in tail else
-                          "模型服务额度不足" if b"quota" in tail else
+                          "模型服务额度不足" if limited else
                           "环境缺少依赖" if b"modulenotfounderror" in tail else
                           f"退出码 {result.returncode}")
                 raise RuntimeError(f"ASR 3.10 · {n}/{name} 失败：{reason}")
