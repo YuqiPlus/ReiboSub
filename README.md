@@ -59,6 +59,8 @@ For Agent routing design notes, see [docs/youtube_agent_workflows.md](docs/youtu
 
 ### Independent goal-driven Agent experiment
 
+For Korean videos, [In-place translation 2.6 (Chinese guide)](docs/positioned-subtitles.md) reads the video directly, pauses for glossary approval and exports positioned Simplified Chinese ASS subtitles. This opt-in route requires local recognition models and a configured vision service.
+
 Choose the experimental autonomous mode in the Agent cockpit and provide a YouTube or ordinary Bilibili video link. New sessions use an evidence-linked controller: the model chooses each next tool, revises a short plan after observations or failures, and selects delivery when artifact checks allow it. There is no mandatory run-through of every tool. The legacy workflow and saved older experimental sessions retain their existing protocols.
 
 Tools include caption discovery and reuse, subtitle-context queries, frame sampling at model-selected times, vision/OCR trials, ASR, bounded 4–30 second audio checks, source comparison, and local translation review. Vision requires a configured image-capable model; local recognition requires its optional dependencies. The model cannot run arbitrary commands, select arbitrary files, change providers, bypass human glossary review for translation, or overwrite existing translated results. Usable existing target-language captions can be delivered after checks without glossary generation or retranslation, subject to the screen-inspection requirements below.
