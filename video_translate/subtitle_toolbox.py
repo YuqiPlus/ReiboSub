@@ -8,7 +8,7 @@ import uuid
 from pathlib import Path
 
 from video_translate.chinese_script import convert_chinese_text, normalize_chinese_script
-from video_translate.subtitle.convert import normalize_subtitle_format, read_subtitle_file, write_subtitle_file
+from video_translate.subtitle.convert import convert_subtitle_file, normalize_subtitle_format, read_subtitle_file, write_subtitle_file
 from video_translate.subtitle.srt import write_srt
 from video_translate.youtube.filenames import filesystem_safe_title
 
@@ -124,8 +124,12 @@ def run_mechanical(info: dict, directory: Path, output_dir: Path, *, operation: 
     if operation == "convert":
         fmt = normalize_subtitle_format(output_format)
         out = output_dir / f"{stem}.converted.{fmt}"
-        cues = read_subtitle_file(source, for_bcc=fmt == "bcc")
-        write_subtitle_file(cues, out, fmt)
+        if info["format"] == "ass" and fmt == "bcc":
+            convert_subtitle_file(source, out, output_format=fmt)
+            cues = read_subtitle_file(out)
+        else:
+            cues = read_subtitle_file(source, for_bcc=fmt == "bcc")
+            write_subtitle_file(cues, out, fmt)
     elif operation == "script":
         script = normalize_chinese_script(script)
         fmt = info["format"]

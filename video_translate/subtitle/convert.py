@@ -27,6 +27,12 @@ def convert_subtitle_file(
         out = source.with_suffix(f".{fmt}")
     else:
         out = out.expanduser().resolve()
+    if fmt == "bcc" and source.suffix.lower() == ".ass":
+        with source.open(encoding="utf-8-sig") as f:
+            if "; ReiboSub-Positioned: 1" in f.read(256).splitlines():
+                from .positioned import to_bcc
+                to_bcc(source, out)
+                return out
     cues = read_subtitle_file(source, for_bcc=fmt == "bcc")
     write_subtitle_file(cues, out, fmt)
     return out
@@ -130,7 +136,7 @@ def _read_bcc(path: Path) -> list[SubtitleCue]:
     return cues
 
 
-def _write_bcc(cues: list[SubtitleCue], path: Path) -> None:
+def _write_bcc(cues: list[SubtitleCue], path: Path, *, locations=None) -> None:
     data = {
         "font_size": 0.4,
         "font_color": "#FFFFFF",
@@ -141,7 +147,7 @@ def _write_bcc(cues: list[SubtitleCue], path: Path) -> None:
             {
                 "from": round(cue.start, 3),
                 "to": round(cue.end, 3),
-                "location": 2,
+                "location": locations[cue.index] if locations is not None else 2,
                 "content": cue.text.strip(),
             }
             for cue in cues
@@ -210,6 +216,8 @@ def _read_ass(path: Path, *, combine_lanes: bool = False) -> list[SubtitleCue]:
         payload = line.split(":", 1)[1].strip()
         parts = payload.split(",", 9)
         if len(parts) < 10:
+            continue
+        if parts[4] == "RS_Mask" and r"\p1" in parts[9]:
             continue
         if combine_lanes and parts[3] == "Base":
             position = re.match(r"^\{\\pos\(960,(\d+)\)\}", parts[9])
