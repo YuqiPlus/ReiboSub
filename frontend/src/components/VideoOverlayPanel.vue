@@ -46,6 +46,22 @@
       </div>
       <div class="video-controls-column">
         <div class="overlay-transform-card">
+          <label class="check-row">
+            <input type="checkbox" v-model="burn" :disabled="hasEdits" />
+            <span>把原位字幕压进视频</span>
+          </label>
+          <p v-if="hasEdits" class="muted compact-note">需先关闭画面变换和贴图，保持原位坐标。</p>
+          <template v-if="burn">
+            <label>字幕样式
+              <select v-model="burnStyle">
+                <option value="fit">白字黑边 · 默认</option>
+                <option value="accent">原画取色 · 彩色黑边</option>
+              </select>
+            </label>
+            <p class="muted compact-note">读取视频旁对应的原位 2.6 ASS，等比字号 80%。左侧只预览原片。导出的 MP4 内已含字幕，播放时请关闭外挂。</p>
+          </template>
+        </div>
+        <div v-if="!burn" class="overlay-transform-card">
           <div class="overlay-layer-head">
             <div>
               <b>画面变换</b>
@@ -100,7 +116,7 @@
         </div>
 
 
-        <details class="studio-disclosure overlay-stickers"><summary>水印与 Logo 遮挡<span>{{ visibleLayers.length ? `${visibleLayers.length} 层已启用` : '可选' }}</span></summary>
+        <details v-if="!burn" class="studio-disclosure overlay-stickers"><summary>水印与 Logo 遮挡<span>{{ visibleLayers.length ? `${visibleLayers.length} 层已启用` : '可选' }}</span></summary>
         <div v-for="layer in layerList" :key="layer.kind" class="overlay-layer-card" :class="{ active: activeLayerKind === layer.kind }">
           <div class="overlay-layer-head">
             <label class="check-row">
@@ -140,7 +156,7 @@
     </div>
     <p v-if="error" class="operation-status bad" role="alert">{{ error }}</p>
     <details class="studio-disclosure video-processing-notes"><summary>处理顺序与注意事项</summary><p>按“镜像 → 裁剪 → 尺寸 → 贴图”处理。左右裁剪以镜像后的画面为准；贴图不跟随镜像翻转。扣背景适合纯色底图片。</p></details>
-    <footer class="studio-save-bar operation-run-bar"><span>原视频不会被覆盖。</span><button type="button" :disabled="!canRun" @click="runProcessing">{{ loading ? '正在加载预览…' : '生成处理后视频' }}</button></footer>
+    <footer class="studio-save-bar operation-run-bar"><span>原视频不会被覆盖。</span><button type="button" :disabled="!canRun" @click="runProcessing">{{ loading ? '正在加载预览…' : burn ? '导出带字幕 MP4' : '生成处理后视频' }}</button></footer>
   </section>
 </template>
 
@@ -168,6 +184,8 @@ const cropFrameRef = ref(null)
 const previewTimeInput = ref('')
 const loading = ref(false)
 const error = ref('')
+const burn = ref(false)
+const burnStyle = ref('fit')
 const activeLayerKind = ref('watermark')
 const dragState = ref(null)
 let previewRequestSequence = 0
@@ -197,14 +215,17 @@ const cropActive = computed(() => Boolean(
     || Number(transformSettings.crop_left_percent)
   )
 ))
+const hasEdits = computed(() => visibleLayers.value.length > 0 || hasVideoTransform(transformSettings))
 const canRun = computed(() => Boolean(
   String(props.inputVideo || '').trim()
   && !loading.value
   && !transformInspection.value.error
-  && (visibleLayers.value.length > 0 || hasVideoTransform(transformSettings))
+  && (burn.value || hasEdits.value)
 ))
 
 watch(() => props.inputVideo, () => {
+  burn.value = false
+  burnStyle.value = 'fit'
   previewRequestSequence += 1
   preview.image_data_url = ''
   preview.time_seconds = 0
@@ -373,6 +394,10 @@ function runProcessing() {
   const inputVideo = String(props.inputVideo || '').trim()
   if (!inputVideo) {
     error.value = '先选择一个本地视频。'
+    return
+  }
+  if (burn.value) {
+    emit('run', { input_video: inputVideo, inplace_style: burnStyle.value })
     return
   }
   const payloadLayers = visibleLayers.value.map((layer) => ({

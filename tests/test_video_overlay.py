@@ -56,6 +56,28 @@ def test_video_overlay_job_builds_two_layer_ffmpeg_command(monkeypatch, tmp_path
     assert command[-1] == str(video.with_name("demo.overlay.mp4"))
 
 
+def test_video_overlay_job_burns_positioned_ass_separately(monkeypatch, tmp_path):
+    video = tmp_path / "demo.mp4"
+    video.touch()
+    video.with_suffix(".zh.原位翻译2.6.等比白字80.ass").touch()
+    video.with_suffix(".zh.原位翻译2.6.等比取色80.ass").touch()
+    video.with_suffix(".inplace-white.mp4").touch()
+    monkeypatch.setattr(web_agent, "ROOT", tmp_path)
+    monkeypatch.setattr(web_agent, "DOWNLOAD_DIR", tmp_path)
+    monkeypatch.setattr(web_agent, "JOB_DIR", tmp_path / "jobs")
+    calls = []
+    monkeypatch.setattr(web_agent, "_run_command", lambda job_id, args: calls.append(args))
+    for style, tag in [("fit", "inplace-white-2"), ("accent", "inplace-color")]:
+        job = web_agent.video_overlay_job({"input_video": str(video), "inplace_style": style})
+        deadline = time.time() + 2
+        while job.status == "running" and time.time() < deadline:
+            time.sleep(0.01)
+        assert job.status == "done", job.error
+        assert job.result["output_video"] == str(video.with_suffix(f".{tag}.mp4"))
+        assert "video_translate.subtitle.inplace.burn" in calls[-1]
+        assert ("--accent" in calls[-1]) == (style == "accent")
+
+
 def test_video_overlay_job_requires_a_layer_or_transform(monkeypatch, tmp_path):
     video = tmp_path / "YoutubeDownloads" / "demo.mp4"
     video.parent.mkdir(parents=True)

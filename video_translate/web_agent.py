@@ -7440,22 +7440,45 @@ def video_overlay_job(payload: dict[str, Any]) -> Job:
         raise FileNotFoundError(f"视频文件不存在: {input_video}")
     layers = _normalize_overlay_layers(payload.get("layers") or [])
     transform_request = _normalize_video_transform(payload.get("transform"))
-    if not layers and not transform_request["active"]:
+    burn_style = payload.get("inplace_style", "")
+    if burn_style not in ("", "fit", "accent"):
+        raise ValueError("原位字幕样式无效")
+    if burn_style:
+        from video_translate.subtitle.inplace.burn import sidecar
+
+        if layers or transform_request["active"]:
+            raise ValueError("请单独压制原位字幕，避免改变画面坐标")
+        _ensure_under_root(sidecar(input_video, burn_style == "accent"))
+    elif not layers and not transform_request["active"]:
         raise ValueError("至少启用一种画面变换，或添加一层贴图。")
     output_value = str(payload.get("out") or "").strip()
     output_reserved = False
     if output_value:
         output_video = _resolve_project_path(output_value)
         _ensure_under_root(output_video)
+        if burn_style and (output_video.exists() or output_video.suffix.lower() != ".mp4"):
+            raise ValueError("原位字幕视频请使用未占用的 MP4 文件名")
     else:
+        tag = "processed" if transform_request["active"] else "overlay"
+        if burn_style:
+            tag = "inplace-color" if burn_style == "accent" else "inplace-white"
         output_video = _reserve_unique_derived_video_path(
-            input_video,
-            "processed" if transform_request["active"] else "overlay",
+            input_video, tag,
         )
         output_reserved = True
     job_slug = _safe_slug(input_video.stem)[:80]
 
     def run_target(job_id: str) -> dict[str, Any]:
+        if burn_style:
+            args = _module_command("video_translate.subtitle.inplace.burn", input_video, output_video)
+            if burn_style == "accent":
+                args.append("--accent")
+            _run_command(job_id, args)
+            return {
+                "input_video": str(input_video),
+                "output_video": str(output_video),
+                "inplace_style": burn_style,
+            }
         out_dir = JOB_DIR / job_id
         asset_dir = out_dir / "overlay_assets"
         video_width, video_height = _video_dimensions(input_video)

@@ -173,6 +173,7 @@
 
           <div v-else-if="activeView === 'video-overlay'" class="page-stack">
             <VideoOverlayPanel v-model:input-video="localVideo" @open-assets="navigateTo('assets')" @run="runVideoOverlay" />
+            <p v-if="overlayError" class="operation-status bad" role="alert">{{ overlayError }}</p>
           </div>
 
           <div v-else-if="activeView === 'ocr-dev'" class="page-stack">
@@ -635,6 +636,7 @@ const subtitleEditorStatus = reactive({ text: '', class: '' })
 const ocrDevStatus = reactive({ text: '', class: '' })
 const asrLabStatus = reactive({ text: '', class: '' })
 const assetStatus = reactive({ text: '', class: '' })
+const overlayError = ref('')
 const agentStatus = reactive({ text: '', class: '' })
 const taskHistoryStatus = reactive({ text: '', class: '' })
 const settingsStatus = reactive({ text: '', class: '' })
@@ -2336,6 +2338,7 @@ async function uploadLocalMedia({ file, title }) {
 }
 
 async function runVideoOverlay(payload) {
+  overlayError.value = ''
   if (!payload?.input_video) {
     setStatus(assetStatus, '先选择本地视频。', 'bad')
     return
@@ -2346,7 +2349,7 @@ async function runVideoOverlay(payload) {
     activeView.value = 'jobs'
     setStatus(assetStatus, '已创建视频处理任务。', 'ok')
   } catch (error) {
-    setStatus(assetStatus, error.message, 'bad')
+    overlayError.value = error.message
   }
 }
 
