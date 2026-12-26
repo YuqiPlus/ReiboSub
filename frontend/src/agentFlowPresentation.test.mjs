@@ -13,6 +13,15 @@ import {
   shouldShowAgentOcrWorkbench,
 } from './agentFlowPresentation.js'
 
+test('inplace reports live stage and recognition progress without exposing command lines', () => {
+  const result = { inplace_step: '1/7 · 定位台标、独立 OCR 追踪',
+    current_job_logs: ['$ python -m path', 'OCR 59.8s · 240 frames', 'unrelated warning'] }
+  const stage = agentOperationPresentation({ status: 'running', phase: 'autonomous_inplace', result })
+  assert.equal(stage.title, result.inplace_step)
+  assert.equal(stage.message, 'OCR 59.8s · 240 frames')
+  assert.equal(agentOperationPresentation({ status: 'done', phase: 'autonomous_inplace', result }), null)
+})
+
 test('uses six stable user-facing Agent stages', () => {
   assert.deepEqual(
     AGENT_FLOW_STAGES.map(({ id, label }) => [id, label]),
@@ -57,6 +66,11 @@ test('maps every current backend phase to a stable stage', () => {
     download_video_for_hybrid: 'source',
     hybrid_anchor_ocr: 'source',
     ocr_full: 'source',
+    inplace_recognition: 'source',
+    inplace_recognition_recovery: 'source',
+    inplace_review: 'translate',
+    inplace_recovery: 'translate',
+    autonomous_inplace: 'translate',
     download_video_for_asr: 'source',
     audio_asr: 'source',
     ocr_reference: 'source',

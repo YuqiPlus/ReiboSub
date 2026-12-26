@@ -8,6 +8,7 @@ export function currentLocalReview(result) {
 }
 
 export function subtitleSourceLabel(result) {
+  if (result?.extraction_preference === 'inplace') return '原位翻译 2.6 · 仅原视频 · OCR ＋ ASR 3.10 ＋ 视觉复核'
   if (result?.extraction_preference === 'screen') return '仅内嵌字幕 · 只保留画面对白与配字，不补口语'
   if (result?.extraction_preference === 'speech' && !result.source_kind) return '仅语音 · 只识别原声对白'
   const assessment = result?.screen_source_assessment

@@ -2275,11 +2275,16 @@ def resume_after_glossary(session,app):
 
 
 def retry(session,app):
+    if session.payload.get("extraction_preference") == "inplace":
+        return run(session,app)
     Runtime(app,session).prepare_explicit_retry()
     return run(session,app)
 
 
 def run(session,app,answer=None):
+    if session.payload.get("extraction_preference") == "inplace":
+        from . import inplace
+        return inplace.run(session, app)
     from scripts.asr_review_agent import llm_json
     from video_translate.agent import reply_review
     runtime=Runtime(app,session);s=runtime.state

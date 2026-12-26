@@ -36,7 +36,7 @@
       <p v-if="!archived && session.result.local_voice_review" class="agent-source-note" role="status">
         {{ localVoiceStatus }}。<a v-if="session.result.local_voice_review.report_path" :href="'/api/file?path=' + encodeURIComponent(session.result.local_voice_review.report_path)" download>查看原音核查记录</a>
       </p>
-      <aside class="glossary-readiness" :class="`review-${glossaryStatus.state}`" role="status">
+      <aside v-if="session.payload?.extraction_preference !== 'inplace' || session.status !== 'done' || session.result.glossary_path" class="glossary-readiness" :class="`review-${glossaryStatus.state}`" role="status">
         <AppIcon name="book" :size="18" /><div><b>术语审核 · {{ glossaryStatus.label }}</b><p>{{ glossaryStatus.message }}</p></div>
       </aside>
       <section v-if="closedDraft" class="agent-question" aria-label="任务结束说明">
@@ -78,6 +78,23 @@
             <p v-if="issue.source_quote">原文：{{ issue.source_quote }}</p>
             <p v-if="issue.translation_quote">译文：{{ issue.translation_quote }}</p>
           </details>
+        </div>
+        <div v-if="session.question.kind === 'inplace_review'" class="autonomous-question">
+          <AgentQuestionMedia :question="session.question" />
+          <small>{{ session.question.item.before.join(' / ') }}</small>
+          <strong>原声：{{ session.question.item.ko }}</strong>
+          <small>{{ session.question.item.after.join(' / ') }}</small>
+          <p v-for="line in session.question.item.screen" :key="line[0]">
+            {{ line[1] === 'dialogue' ? '画面对白' : '配字' }}：{{ line[2] }} · {{ line[3] }}
+          </p>
+          <p v-if="session.question.item.draft">当前译文：{{ session.question.item.draft }}</p>
+          <input v-model="inplaceText" maxlength="300" placeholder="填写这句的中文译文" aria-label="修订原位对白" />
+          <div class="toolbar">
+            <button type="button" :disabled="!inplaceText.trim()" @click="submitInplace('edit')">用我的译文</button>
+            <button v-if="session.question.item.draft" class="secondary" type="button" @click="submitInplace('keep')">保留当前译文</button>
+            <button v-if="session.question.item.screen.some(s => s[1] === 'dialogue')" class="secondary" type="button" @click="submitInplace('covered')">画面已说完整</button>
+            <button class="secondary" type="button" @click="submitInplace('skip')">不翻译这句原声</button>
+          </div>
         </div>
         <div v-if="session.question.kind === 'autonomous_question'" class="autonomous-question">
           <p v-if="session.question.question_type === 'translation'">请结合原片补充线索或确认译法；只对这条继续复核，不会重翻整片。</p>
@@ -190,6 +207,12 @@
         </div>
       </div>
 
+      <div v-if="session.status === 'done' && session.result?.inplace_ass" class="agent-decision-card agent-delivery-card">
+        <h3>原位翻译 2.6 · ASS 已生成</h3>
+        <p>{{ session.result.inplace_screen_count }} 条原位文字 · {{ session.result.inplace_voice_count }} 条底部对白 · 白字黑边</p>
+        <a class="button-link delivery-primary" :href="`/api/file?path=${encodeURIComponent(session.result.playback_ass || session.result.inplace_ass)}`" download><AppIcon name="download" :size="15" />下载原位 ASS</a>
+        <p class="delivery-quality-note">自动译稿，未经人工校订。请单独加载此 ASS。<button class="ghost mini" type="button" @click="$emit('open-view', 'assets')">打开素材库</button></p>
+      </div>
       <div v-if="(isAutonomous || session.status === 'done') && session.result?.translated_srt" class="agent-decision-card agent-delivery-card">
         <div class="delivery-file-icon"><AppIcon name="log" :size="21" /></div>
         <div class="delivery-heading">
@@ -310,6 +333,7 @@
               <option value="auto">智能提取</option>
               <option value="screen">仅内嵌字幕</option>
               <option value="speech">仅语音</option>
+              <option value="inplace">原位翻译 2.6 · 独立识别</option>
             </select>
           </label>
           <label class="composer-select"><AppIcon name="language" :size="16" /><span class="sr-only">音源语言</span><select aria-label="音源语言" :value="sourceLanguage" @change="$emit('update:sourceLanguage', $event.target.value)"><option value="auto">自动识别语言</option><option value="korean">韩语</option><option value="japanese">日语</option><option value="english">英语</option><option value="chinese">中文</option></select></label>
@@ -323,7 +347,8 @@
       </form>
 
       <p v-if="agentMode === 'autonomous'" class="agent-composer-help">
-        {{ extractionPreference === 'screen' ? '只收录画面中的节目字幕和配字，语音仅辅助校对。' :
+        {{ extractionPreference === 'inplace' ? '韩语 → 简体中文。独立识别画面和原声，不读外挂或旧译稿。参考历史术语，等你确认后再翻译并输出白字黑边 ASS。将调用付费模型。' :
+           extractionPreference === 'screen' ? '只收录画面中的节目字幕和配字，语音仅辅助校对。' :
            extractionPreference === 'speech' ? '只转录原声对白，忽略画面文字和外挂字幕。' :
            '优先使用可靠字幕，按场景补充未被字幕表达的对白。' }}
       </p>
@@ -590,6 +615,12 @@ const sourceLink = computed(() => {
   try { const parsed = new URL(value); return ['https:', 'http:'].includes(parsed.protocol) ? parsed.href : '' } catch { return '' }
 })
 const autonomousClue = ref('')
+const inplaceText = ref('')
+watch(() => props.session?.question?.item?.token, () => { inplaceText.value = '' })
+function submitInplace(choice) {
+  emit('answer-agent', { action: 'inplace_decision', choice,
+    token: props.session.question.item.token, text: inplaceText.value })
+}
 const isAutonomous = computed(() => props.session?.payload?.agent_mode === 'autonomous')
 const concludedWithIssues = computed(() => props.session?.result?.completion_status === 'completed_with_issues')
 const manuallyCompleted = computed(() => props.session?.result?.completion_status === 'completed_manually')
@@ -733,6 +764,7 @@ const resultItems = computed(() => {
   const result = props.session?.result || {}
   return [
     ['源字幕', result.source_srt],
+    ['独立原位 ASS', result.inplace_ass],
     ['Glossary', result.glossary_path],
     [deliverySubtitleLabel.value, result.translated_srt],
     ['视频', result.input_video],

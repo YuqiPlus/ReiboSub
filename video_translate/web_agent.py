@@ -934,13 +934,21 @@ def start_agent_session(payload: dict[str, Any], *, prepared_task: dict[str, Any
         from video_translate.agent.link_routing import VERSION
         normalized_payload["link_routing_version"]=VERSION
         preference = payload.get("extraction_preference", "auto")
-        if preference not in ("auto", "screen", "speech"):
-            raise ValueError("字幕提取偏好必须为 auto、screen 或 speech")
+        if preference not in ("auto", "screen", "speech", "inplace"):
+            raise ValueError("不支持的字幕提取偏好")
         normalized_payload["extraction_preference"] = preference
         from video_translate.asr310 import installed
         normalized_payload["korean_voice_pipeline"]="asr310" if installed() else "asr22"
     normalized_payload['target_language'] = target_language_code(payload.get('target_language') or ('zh' if prepared_task else default_translation_target(origin)))
     normalized_payload["source_language"] = normalize_source_language(normalized_payload.get("source_language") or "auto")
+    if normalized_payload.get("extraction_preference") == "inplace":
+        if not origin or normalized_payload.get("agent_mode") != "autonomous":
+            raise ValueError("原位翻译需要自主 Agent 和视频链接")
+        if normalized_payload["target_language"] != "zh" or normalized_payload["source_language"] not in ("auto", "korean"):
+            raise ValueError("原位翻译 2.6 目前仅支持韩语 → 简体中文")
+        if normalized_payload.get("korean_voice_pipeline") != "asr310":
+            raise ValueError("原位翻译需要完整的 ASR 3.10 本地环境")
+        normalized_payload["source_language"] = "korean"
     normalized_payload["ocr_language"] = normalize_source_language(normalized_payload.get("ocr_language") or "auto")
     requested_pipeline_version = normalized_payload.get("ocr_pipeline_version")
     requested_extraction_mode = normalized_payload.get("ocr_extraction_mode")
@@ -1121,6 +1129,11 @@ def continue_agent_task(task_id: str) -> AgentSession:
         latest=max(related,key=lambda s:s.updated_at,default=None)
         if latest and latest.status == 'waiting' and latest.phase == 'autonomous_checkpoint':
             return latest
+        if task["payload"].get("extraction_preference") == "inplace":
+            if latest and latest.status in {"running", "done", "waiting"}:
+                return latest
+            if task.get("current_stage") == "glossary_review":
+                return _restore_agent_glossary_review(task)
         if task.get('payload',{}).get('segmented_experiment') and latest and latest.status in {'running','waiting'}:
             return latest
         if latest and ((latest.status=='waiting' and latest.question.get('kind') in {'autonomous_review_result','autonomous_issue_review'})
@@ -1409,8 +1422,8 @@ def _completed_task_translation_session(
         return None
     if str(_task_stage_value(task, "translate", "glossary_digest") or "") != glossary_digest:
         return None
-    translated_srt = _task_stage_path(task, "translate", "translated_srt")
-    if not translated_srt:
+    inplace_delivery = task.get("payload", {}).get("extraction_preference") == "inplace"
+    if not _task_stage_path(task, "translate", "inplace_ass" if inplace_delivery else "translated_srt"):
         return None
     with _LOCK:
         sessions = sorted(_AGENT_SESSIONS.values(), key=lambda item: item.updated_at, reverse=True)
@@ -1726,6 +1739,9 @@ def answer_agent_session(session_id: str, answer: dict[str, Any]) -> AgentSessio
     if session.question.get('question_type')=='translation' and isinstance(answer.get('confirmed_text'),str) and answer['confirmed_text'] in ACTION_LABELS:
         raise ValueError('这是旧的控制动作标签，不是字幕正文；请播放片段后直接补充内容线索。')
     action = str(answer.get("action") or "")
+    if session.question.get("kind") in {"inplace_review", "inplace_recovery"}:
+        from video_translate.agent import inplace
+        return inplace.answer(session, sys.modules[__name__], answer)
     if session.payload.get('segmented_experiment') and action == 'autonomous_fallback':
         raise ValueError('分段实验不能切回旧流程，以免写入原工程。')
     if session.question.get('kind') in {'autonomous_review_result','autonomous_issue_review'}:
@@ -3827,11 +3843,18 @@ def _ensure_agent_task(
     isolated_segment_id: str | None = None,
     isolated_scene_id: str | None = None,
     isolated_voice_id: str | None = None,
+    isolated_inplace_id: str | None = None,
 ) -> dict[str, Any]:
     TASK_DIR.mkdir(parents=True, exist_ok=True)
     normalized = normalize_video_url(normalized_url)
     video_key = _youtube_task_key(normalized)
-    if isolated_voice_id:
+    if isolated_inplace_id:
+        if (task_id or isolated_segment_id or isolated_scene_id or isolated_voice_id
+                or not re.fullmatch(r'[a-f\d]{12}', isolated_inplace_id)):
+            raise ValueError("原位翻译任务编号无效")
+        existing = (TASK_DIR / f'inplace_{video_key}_{isolated_inplace_id}').resolve()
+        existing.mkdir(exist_ok=False)
+    elif isolated_voice_id:
         if task_id or isolated_segment_id or isolated_scene_id or not re.fullmatch(r'[a-f\d]{12}',isolated_voice_id):
             raise ValueError('语音重建任务编号无效')
         existing=(TASK_DIR / f'voice-recovery_{video_key}_{isolated_voice_id}').resolve()
@@ -4149,6 +4172,11 @@ def _agent_session_from_task(task: dict[str, Any]) -> AgentSession:
             break
     if glossary_path:
         result["glossary_path"] = glossary_path
+    if payload.get("extraction_preference") == "inplace":
+        result["extraction_preference"] = "inplace"
+        if translate_done:
+            for key in ("inplace_ass", "inplace_screen_count", "inplace_voice_count", "delivery_mode"):
+                result[key] = _task_stage_value(task, "translate", key)
     if translated_srt:
         result["translated_srt"] = translated_srt
     if translated_sidecar:
@@ -4446,6 +4474,8 @@ def _update_task_stage(
         if not isinstance(item, dict):
             item = {}
             stages[stage] = item
+        if status in {"running", "waiting", "done"} and item.get("status") == "failed":
+            item.pop("error", None)
         item.update({key: _task_serializable(value) for key, value in values.items() if value is not None and value != ""})
         item["status"] = status
         item["updated_at"] = time.time()
@@ -5568,6 +5598,8 @@ def _agent_fail(session_id: str, exc: Exception) -> None:
 
 def _task_stage_for_phase(phase: str) -> str:
     if phase in {
+        "inplace_recognition",
+        "inplace_recognition_recovery",
         "ocr_full",
         "confirm_ocr_reuse",
         "confirm_hybrid_ocr_settings",
@@ -5587,7 +5619,8 @@ def _task_stage_for_phase(phase: str) -> str:
         return "asr"
     if phase in {"generate_glossary", "prepare_glossary_candidates", "review_glossary"}:
         return "glossary"
-    if phase in {"translate_pending", "translate", "download_video_for_translation"}:
+    if phase in {"translate_pending", "translate", "download_video_for_translation", "autonomous_inplace",
+                 "inplace_review", "inplace_recovery"}:
         return "translate"
     if phase in {
         "probe",

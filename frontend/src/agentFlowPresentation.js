@@ -44,6 +44,11 @@ export const AGENT_PHASE_PRESENTATIONS = freezeEntries({
   download_video_for_hybrid: { stageId: 'source', label: '下载视频用于定轴 OCR' },
   hybrid_anchor_ocr: { stageId: 'source', label: '英文定轴 + 原声 OCR' },
   ocr_full: { stageId: 'source', label: 'OCR 提取原文字幕' },
+  inplace_recognition: { stageId: 'source', label: '原位识别与角色核对' },
+  inplace_recognition_recovery: { stageId: 'source', label: '原位识别 · 等待恢复' },
+  inplace_review: { stageId: 'translate', label: '原位翻译 · 待确认对白' },
+  inplace_recovery: { stageId: 'translate', label: '原位翻译 · 等待恢复' },
+  autonomous_inplace: { stageId: 'translate', label: '原位翻译与排版' },
   download_video_for_asr: { stageId: 'source', label: '下载视频用于 ASR' },
   audio_asr: { stageId: 'source', label: 'ASR 提取完整台词' },
   ocr_reference: { stageId: 'source', label: '提取 OCR 参考字幕' },
@@ -298,6 +303,14 @@ export function agentOperationPresentation(session) {
     detail: Number.isInteger(queue.position) && queue.position > 0 ? `当前队列位置：${queue.position}` : '',
   }
   const phase = normalizeKey(session?.phase)
+  if (phase === 'autonomous_inplace' || phase === 'inplace_recognition') {
+    const logs = session.result?.current_job_logs || []
+    const progress = [...logs].reverse().find(line => /^(OCR |ASR 3\.10 · |visual |scan |translate |proof |located |原声语义复核|原位翻译 · |Rechecking speech windows)/.test(line))
+    return {
+      title: session.result?.inplace_step || '正在准备独立识别',
+      message: progress || (phase === 'inplace_recognition' ? '正在核对画面字和原声，术语确认后才开始翻译。' : '画面按原位置翻译，未上屏的口语补在下方。'),
+    }
+  }
   const progress = extractionProgress(phase, session.result || {}) || batchProgress(phase, session.result || {})
   if (progress) return progress
   if (phase === 'autonomous_asr' && session.result?.current_job_name?.includes('ASR 3.10')) {

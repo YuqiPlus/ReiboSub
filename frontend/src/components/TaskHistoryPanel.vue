@@ -15,7 +15,8 @@
         <p v-if="taskError(task)" class="history-card-error" :title="taskError(task)"><AppIcon name="log" :size="14" /><span>{{ taskError(task) }}</span></p>
         <p v-if="completedWithIssues(task)" class="history-review-status"><b>草稿 · 未通过验收</b><span>{{ task.quality_warning || task.stages?.translate?.quality_warning || '任务已结束，未确认项保留在复核记录中。' }}</span></p>
         <p v-if="task.resource_queue?.state === 'waiting'" class="history-review-status"><b>{{ task.resource_queue.resource === 'local_asr' ? '本地语音识别排队中' : 'GPU 排队中' }}</b><span>轮到后自动继续，不计失败。</span></p>
-        <p class="history-review-status" :class="`review-${glossaryReviewPresentation(task).state}`"><b>术语审核 · {{ glossaryReviewPresentation(task).label }}</b><span>{{ glossaryReviewPresentation(task).message }}</span></p>
+        <p v-if="task.payload?.extraction_preference === 'inplace' && isCompleted(task) && !task.stages?.glossary" class="history-review-status"><b>原位翻译 2.6</b><span>独立识别 · 白字 ASS</span></p>
+        <p v-else class="history-review-status" :class="`review-${glossaryReviewPresentation(task).state}`"><b>术语审核 · {{ glossaryReviewPresentation(task).label }}</b><span>{{ glossaryReviewPresentation(task).message }}</span></p>
         <div class="history-card-footer">
           <button v-if="task.segment_rerun_available && !isArchivedTask(task)" class="secondary" type="button" :disabled="anyBusy" title="复用本地分段证据，另开任务；不覆盖原稿" @click="emit('segment-replay', task)">分段重跑（实验）</button>
           <div class="history-primary-actions"><button v-if="isArchivedTask(task)" class="secondary" :disabled="anyBusy" @click="emit('reopen-task', task)">恢复任务</button><button v-else-if="!isCompleted(task)" :disabled="anyBusy" @click="emit('continue-task', task.id)">{{ isBusy(task) ? '处理中…' : isTaskRunning(task) ? '查看运行' : '继续任务' }}</button><button v-else class="secondary" @click="toggleDetails(task.id)">查看记录</button><button v-if="!isArchivedTask(task)" class="secondary" :disabled="anyBusy || isTaskRunning(task)" title="暂不处理，保留视频、字幕和记录" @click="emit('archive-task', task)">归档</button><button v-for="entry in artifactShortcuts(task)" :key="entry.artifact.path" class="secondary" :title="entry.artifact.path" @click="openArtifact(task, entry.stage, entry.artifact)"><AppIcon :name="entry.artifact.kind === 'glossary' ? 'book' : 'log'" :size="15" />{{ entry.label }}</button></div>
@@ -165,7 +166,12 @@ const counts = computed(() => ({
 
 const visibleTasks = computed(() => {
   const needle = query.value.toLocaleLowerCase()
-  return props.tasks.filter((task) => {
+  return props.tasks.map(task => {
+    if (task.payload?.extraction_preference !== 'inplace') return task
+    const legacy = isCompleted(task) && !task.stages?.glossary
+    const stages = (task.stage_items || []).filter(s => !legacy || ['probe', 'translate'].includes(s.id))
+    return { ...task, stage_items: stages.map(s => ({ ...s, inplace: true, can_rerun: false })) }
+  }).filter((task) => {
     if (!matchesFilter(task, activeFilter.value)) return false
     if (!needle) return true
     const stageText = (task.stage_items || [])
@@ -359,6 +365,7 @@ function currentStageLabel(stage) {
 }
 
 function stageDisplayLabel(stage) {
+  if (stage?.inplace) return ({ probe: '原视频', source: '独立识别', ocr: '独立识别', glossary: '术语审核', translate: '原位翻译' })[stage.id] || stage.label
   if (stage?.source_stage === 'asr') return 'ASR 原文字幕'
   const labels = {
     probe: '来源检测',
@@ -421,7 +428,7 @@ function artifactItems(stage, task = {}) {
   const candidates = [
     { kind: 'glossary', label: '打开术语表', path: stage?.glossary_path || nested.glossary_path },
     { kind: 'source_srt', label: '查看原文 SRT', path: stage?.source_srt || nested.source_srt },
-    { kind: 'playback_ass', label: '下载固定轨道 ASS', path: stage?.playback_ass || nested.playback_ass },
+    { kind: 'playback_ass', label: stage?.inplace ? '下载原位 ASS' : '下载固定轨道 ASS', path: stage?.playback_ass || stage?.inplace_ass || nested.playback_ass },
     { kind: 'playback_srt', label: '下载稳定排版 SRT', path: stage?.playback_srt || nested.playback_srt },
     { kind: 'translated_srt', label: `查看${targetSubtitleLabel(task.payload?.target_language || task.target_language)}`, path: stage?.translated_srt || nested.translated_srt },
     { kind: 'translated_sidecar', label: '查看字幕副本', path: stage?.translated_sidecar || nested.translated_sidecar },
