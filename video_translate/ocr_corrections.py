@@ -1,5 +1,6 @@
 """Human source edits are bound to an exact cue, never to a translation term."""
 from dataclasses import replace
+from difflib import SequenceMatcher
 import json
 from pathlib import Path
 import re
@@ -10,6 +11,53 @@ from video_translate.asr_review_web import write_json_atomic
 from video_translate.subtitle.srt import read_srt, write_srt
 
 _LOCK = threading.RLock()
+
+
+def review_examples(records, language):
+    """Export only same-language source pairs, never translations or task metadata."""
+    pairs = {}
+    for r in sorted(records, key=lambda item: item.get("at", 0), reverse=True):
+        if r.get("language") != language:
+            continue
+        old, new = r["original"].strip(), r["corrected"].strip()
+        if old and new and old != new:
+            pairs.setdefault((old, new), {"original": old, "corrected": new})
+    return list(pairs.values())
+
+
+class GlyphHints:
+    """Index mistakes inside longer lines. A match only requests a fresh reading."""
+    def __init__(self, examples):
+        self.index = {}
+        for pair in examples:
+            old, new = map(self.key, (pair["original"], pair["corrected"]))
+            if not old or old == new:
+                continue
+            anchors = {old}
+            for op, a, b, _, _ in SequenceMatcher(None, old, new, autojunk=False).get_opcodes():
+                if op == "equal":
+                    continue
+                if b - a >= 2:
+                    anchors.add(old[a:b])
+                # Never flag an isolated Korean syllable out of context.
+                for start in range(max(0, a - 1), min(b, len(old) - 1)):
+                    anchors.add(old[start:start + 2])
+            for anchor in sorted(anchors):
+                self.index.setdefault(anchor, []).append(pair)
+
+    @staticmethod
+    def key(s):
+        return re.sub(r"[^\w]", "", s).casefold()
+
+    def matches(self, text):
+        word = self.key(text)
+        hits = []
+        for anchor, examples in self.index.items():
+            if anchor == word or (len(anchor) >= 2 and anchor in word):
+                for ex in examples:
+                    if ex not in hits:
+                        hits.append(ex)
+        return hits[:3]
 
 
 def edits(data, texts=None, *, allow_applied=False):
