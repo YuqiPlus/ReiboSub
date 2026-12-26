@@ -45,6 +45,14 @@ def test_approval_required_for_screen_and_resume(tmp_path, monkeypatch):
     from video_translate import llm_config
     monkeypatch.setattr(llm_config, "load_llm_task_config",
                         lambda _: SimpleNamespace(api_key=True, base_url=True, model=True))
+    # Recognition checkpoints are already complete. Building this plan must
+    # not require local OCR weights or additional interpreter environments.
+    def staged_recognition(video, root):
+        for module, ext in (("scan", "jsonl"), ("turns", "turns.json"), ("overlap", "sep.json")):
+            yield module, ["python", "-u", "-m", "video_translate.ocr4." + module,
+                           str(video), str(root / ("raw." + ext))]
+
+    monkeypatch.setattr(inplace, "raw_stages", staged_recognition)
     root = tmp_path / "fresh"
     video = tmp_path / "original.mp4"
     video.write_bytes(b"media")
